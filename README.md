@@ -30,4 +30,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\src\build.ps1
 | `dist/` | 本机构建生成的程序和第三方声明，由 Git 忽略 |
 | `local/原版便携包/` | 本机归档的原版便携包，含原始单通道记录和运行设置，由 Git 忽略 |
 
-第三方色图的来源和许可见[第三方色图许可](第三方色图许可.txt)。项目代码的许可证待定。
+## 许可证
+
+本项目自有代码采用 [GNU General Public License v3.0 only](LICENSE)（`GPL-3.0-only`）。分发本项目或其衍生版本时，须按 GPLv3 的要求向接收者提供对应源码。
+
+第三方色图沿用各自的许可证，详见[第三方色图许可](第三方色图许可.txt)。
