@@ -1,0 +1,11 @@
+/dist/
+/local/
+bin/
+obj/
+.vs/
+*.exe
+*.pdb
+*.user
+visualize-colors.ini
+visualize-settings.ini
+visualize-view.ini
