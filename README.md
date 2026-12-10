@@ -4,8 +4,6 @@ Windows 桌面工具，用来导入和回放单通道或多通道电压记录，
 
 ## 构建和运行
 
-可从 [GitHub Releases](https://github.com/m1tsake/spatial-signal-visualizer/releases/tag/v1.21.2) 下载 Windows 便携包，解压后双击「空间信号可视化.exe」。
-
 在 Windows 10 或 11 上打开 PowerShell，进入本目录后执行以下命令。
 
 ```powershell
