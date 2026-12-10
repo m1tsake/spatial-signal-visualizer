@@ -127,7 +127,11 @@ namespace SpaceSignal
         }
     }
 
-    internal enum Glyph { None, Folder, Play, Pause, Restart, Loop, Chevron, UpChevron, ResetView, Peak, Expand, Restore }
+    internal enum Glyph
+    {
+        None, Folder, Play, Pause, Restart, Loop, Chevron, UpChevron, ResetView, Peak, Expand, Restore,
+        RotateRight, FlipHorizontal, FlipVertical, ViewTop, ViewFront, ViewSide, FitView
+    }
 
     internal sealed class ActionButton : Button
     {
@@ -170,9 +174,18 @@ namespace SpaceSignal
             set { preview = value; Invalidate(); }
         }
 
+        protected override void WndProc(ref Message m)
+        {
+            bool movedOrResized = WindowRepaint.GeometryChanged(ref m);
+            base.WndProc(ref m);
+            if (movedOrResized && Visible)
+                Invalidate();
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics graphics = e.Graphics;
+            graphics.Clear(BackColor);
             Theme.Prepare(graphics);
             Color fill = Primary ? Theme.Accent : Theme.Card;
             Color outline = Primary ? fill : Theme.ControlLine;
@@ -296,6 +309,33 @@ namespace SpaceSignal
                     case Glyph.UpChevron:
                         graphics.DrawLines(pen, new[] { new Point(3, 9), new Point(7, 5), new Point(11, 9) });
                         break;
+                    case Glyph.RotateRight:
+                        graphics.DrawLine(pen, 2, 3, 7, 3);
+                        graphics.DrawArc(pen, 3, 3, 8, 8, -90, 90);
+                        graphics.DrawLine(pen, 11, 7, 11, 11);
+                        graphics.DrawLines(pen, new[] { new Point(8, 8), new Point(11, 11), new Point(14, 8) });
+                        break;
+                    case Glyph.FlipHorizontal:
+                        graphics.DrawLine(pen, 7, 1, 7, 13);
+                        graphics.DrawPolygon(pen, new[] { new Point(1, 10), new Point(1, 4), new Point(4, 10) });
+                        graphics.DrawPolygon(pen, new[] { new Point(13, 10), new Point(13, 4), new Point(10, 10) });
+                        break;
+                    case Glyph.FlipVertical:
+                        graphics.DrawLine(pen, 1, 7, 13, 7);
+                        graphics.DrawPolygon(pen, new[] { new Point(4, 1), new Point(10, 1), new Point(4, 4) });
+                        graphics.DrawPolygon(pen, new[] { new Point(4, 13), new Point(10, 13), new Point(4, 10) });
+                        break;
+                    case Glyph.ViewTop:
+                    case Glyph.ViewFront:
+                    case Glyph.ViewSide:
+                        DrawViewGlyph(graphics, symbol, pen);
+                        break;
+                    case Glyph.FitView:
+                        graphics.DrawEllipse(pen, 1, 1, 9, 9);
+                        graphics.DrawLine(pen, 9, 9, 13, 13);
+                        graphics.DrawLine(pen, 3.5f, 5.5f, 7.5f, 5.5f);
+                        graphics.DrawLine(pen, 5.5f, 3.5f, 5.5f, 7.5f);
+                        break;
                     case Glyph.ResetView:
                         graphics.DrawArc(pen, 2, 2, 10, 10, -130, 280);
                         graphics.DrawLines(pen, new[] { new Point(2, 2), new Point(2, 6), new Point(6, 6) });
@@ -318,6 +358,29 @@ namespace SpaceSignal
             }
             graphics.Restore(state);
         }
+
+        private static void DrawViewGlyph(Graphics graphics, Glyph symbol, Pen pen)
+        {
+            var left = new Point(1, 4);
+            var back = new Point(6, 1);
+            var right = new Point(13, 3);
+            var middle = new Point(8, 6);
+            var lowerLeft = new Point(1, 11);
+            var lowerMiddle = new Point(8, 13);
+            var lowerRight = new Point(13, 10);
+            Point[] face;
+            if (symbol == Glyph.ViewTop)
+                face = new[] { left, back, right, middle };
+            else if (symbol == Glyph.ViewFront)
+                face = new[] { left, middle, lowerMiddle, lowerLeft };
+            else
+                face = new[] { middle, right, lowerRight, lowerMiddle };
+            using (var fill = new SolidBrush(Color.FromArgb(115, pen.Color)))
+                graphics.FillPolygon(fill, face);
+            graphics.DrawPolygon(pen, new[] { left, back, right, lowerRight, lowerMiddle, lowerLeft });
+            graphics.DrawLines(pen, new[] { left, middle, right });
+            graphics.DrawLine(pen, middle, lowerMiddle);
+        }
     }
 
     internal abstract class BufferedCanvas : System.Windows.Forms.Control
@@ -328,6 +391,14 @@ namespace SpaceSignal
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
                 ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
             TabStop = false;
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            bool movedOrResized = WindowRepaint.GeometryChanged(ref m);
+            base.WndProc(ref m);
+            if (movedOrResized && Visible)
+                Invalidate(true);
         }
     }
 }

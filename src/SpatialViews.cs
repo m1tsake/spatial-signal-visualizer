@@ -13,6 +13,7 @@ namespace SpaceSignal
 {
     internal abstract class SignalCanvas : BufferedCanvas
     {
+        public const int ChartHeaderHeight = 42;
         private VoltageScale manualScale;
         private int visualVersion;
         private int drawnVisualVersion = -1;
@@ -24,6 +25,9 @@ namespace SpaceSignal
         protected SamplePosition Position { get; private set; }
         protected int SelectedChannel { get; private set; }
         protected ColorPreset Palette { get; private set; }
+        protected bool ChartFullscreen { get; private set; }
+        protected bool FullscreenHeaderVisible { get; private set; }
+        private Rectangle ChartHeader { get { return new Rectangle(0, 0, Width, ChartHeaderHeight); } }
         protected bool HasMultipleCells
         {
             get { return Recording != null && (Recording.Columns > 1 || Recording.Rows > 1); }
@@ -36,6 +40,43 @@ namespace SpaceSignal
         protected SignalCanvas()
         {
             Palette = ColorPreset.All[0];
+        }
+
+        public void SetChartFullscreen(bool value)
+        {
+            if (ChartFullscreen == value)
+                return;
+            ChartFullscreen = value;
+            FullscreenHeaderVisible = false;
+            OnChartFullscreenChanged();
+            MarkVisualChange();
+            Invalidate();
+        }
+
+        public void SetFullscreenHeaderVisible(bool value)
+        {
+            if (FullscreenHeaderVisible == value)
+                return;
+            FullscreenHeaderVisible = value;
+            Invalidate(ChartHeader);
+        }
+
+        protected bool IsFullscreenHeaderAt(Point location)
+        {
+            return FullscreenHeaderVisible && ChartHeader.Contains(location);
+        }
+
+        protected void DrawFullscreenHeader(Graphics g, Rectangle clip)
+        {
+            if (!FullscreenHeaderVisible || !clip.IntersectsWith(ChartHeader))
+                return;
+            using (var fill = new SolidBrush(Theme.Card))
+            using (var separator = new Pen(Theme.Line))
+            {
+                g.FillRectangle(fill, ChartHeader);
+                g.DrawLine(separator, 0, ChartHeaderHeight - 1, Width, ChartHeaderHeight - 1);
+            }
+            CachedLabel(g, AccessibleName, Theme.Heading, Theme.Text, new Rectangle(16, 6, 192, 32));
         }
 
         public void ShowFrame(Recording recording, int frame, int channel)
@@ -124,6 +165,7 @@ namespace SpaceSignal
         protected virtual void OnRecordingChanged() { }
         protected virtual void OnChannelChanged() { }
         protected virtual void OnPaletteChanged() { }
+        protected virtual void OnChartFullscreenChanged() { }
         protected virtual void OnScaleChanged() { }
     }
 
@@ -131,10 +173,13 @@ namespace SpaceSignal
     {
         private const int RasterTileThreshold = 64;
         private const int HeaderReadingLeft = 108;
-        private const int HeaderButtonInset = 118;
-        private static readonly long MaximumPaintDelay = Stopwatch.Frequency / 50;
+        private const int DefaultHeaderButtonInset = 118;
+        private const int LegendPanelWidth = 96;
+        private const int LegendBarWidth = 13;
+        private static readonly long MaximumPaintDelay = Stopwatch.Frequency / 60;
         private static readonly Color EmptyReadingInk = Theme.EmptyChannelText(Theme.Card);
         private Rectangle grid;
+        private Size displayGridSize;
         private Rectangle[] tiles = new Rectangle[0];
         private Bitmap backdrop;
         private Bitmap gridImage;
@@ -147,11 +192,29 @@ namespace SpaceSignal
         private int readingFontSize;
         private bool compactGrid;
         private Color emptyTileInk;
+        private bool skipEmptyChannels;
         private int hoveredChannel = -1;
         private int bottomInset;
+        private int headerButtonInset = DefaultHeaderButtonInset;
         private long lastGridPaint;
 
         public event Action<int> ChannelSelected;
+
+        public void SetSkipEmptyChannels(bool skip)
+        {
+            if (skipEmptyChannels == skip)
+                return;
+            skipEmptyChannels = skip;
+            hoveredChannel = -1;
+            ClearBackdrop();
+            MarkVisualChange();
+            Invalidate();
+        }
+
+        private int VisibleTileCount
+        {
+            get { return skipEmptyChannels ? Recording.InputChannelCount : tiles.Length; }
+        }
 
         public HeatView()
         {
@@ -160,6 +223,29 @@ namespace SpaceSignal
             AccessibleRole = AccessibleRole.Graphic;
             SetStyle(ControlStyles.Selectable, true);
             TabStop = true;
+        }
+
+        public HeatOrientation Orientation { get; private set; }
+
+        public void SetOrientation(HeatOrientation orientation)
+        {
+            if (Orientation.Equals(orientation))
+                return;
+            Orientation = orientation;
+            ClearGridLayout();
+            Cursor = Cursors.Default;
+            MarkVisualChange();
+            Invalidate();
+        }
+
+        public void SetHeaderButtonInset(int pixels)
+        {
+            pixels = Math.Max(0, pixels);
+            if (headerButtonInset == pixels)
+                return;
+            Rectangle oldReadingBounds = CompactReadingBounds;
+            headerButtonInset = pixels;
+            Invalidate(Rectangle.Union(oldReadingBounds, CompactReadingBounds));
         }
 
         public void PaintOverdueFrame(long now)
@@ -194,10 +280,12 @@ namespace SpaceSignal
             if (grid.IsEmpty)
             {
                 lastGridPaint = Stopwatch.GetTimestamp();
+                DrawFullscreenHeader(g, e.ClipRectangle);
                 return;
             }
 
             bool multipleCells = HasMultipleCells;
+            int visibleTiles = VisibleTileCount;
             bool gridInClip = e.ClipRectangle.IntersectsWith(grid);
             if (gridInClip)
             {
@@ -211,7 +299,7 @@ namespace SpaceSignal
                     VoltageScale scale = DisplayScale;
                     using (var brush = new SolidBrush(Theme.Plot))
                     {
-                        for (int index = 0; index < tiles.Length; index++)
+                        for (int index = 0; index < visibleTiles; index++)
                         {
                             double value = Recording.VoltageAt(Position, index);
                             brush.Color = Palette.At(scale.Unit(value));
@@ -229,7 +317,7 @@ namespace SpaceSignal
                     // TextRenderer normally acquires and releases a GDI context for each label.
                     using (var text = new TileTextContext(g))
                     {
-                        for (int index = 0; index < tiles.Length; index++)
+                        for (int index = 0; index < visibleTiles; index++)
                         {
                             if (e.ClipRectangle.IntersectsWith(tiles[index]))
                                 DrawTileReading(text, index, gridValues[index], gridColors[index], multipleCells);
@@ -237,13 +325,14 @@ namespace SpaceSignal
                     }
                 }
             }
-            if (multipleCells && SelectedChannel >= 0 && SelectedChannel < tiles.Length &&
+            if (multipleCells && SelectedChannel >= 0 && SelectedChannel < visibleTiles &&
                 e.ClipRectangle.IntersectsWith(Rectangle.Inflate(tiles[SelectedChannel], 3, 3)))
             {
                 Color heat = Palette.At(DisplayScale.Unit(Recording.VoltageAt(Position, SelectedChannel)));
                 DrawTileSelection(g, tiles[SelectedChannel], heat);
             }
-            if (compactGrid && e.ClipRectangle.IntersectsWith(CompactReadingBounds))
+            DrawFullscreenHeader(g, e.ClipRectangle);
+            if ((!ChartFullscreen || FullscreenHeaderVisible) && compactGrid && e.ClipRectangle.IntersectsWith(CompactReadingBounds))
                 DrawCompactReading(g);
             if (gridInClip)
                 ReportDrawnFrame();
@@ -261,8 +350,9 @@ namespace SpaceSignal
             {
                 VoltageScale scale = DisplayScale;
                 int inputChannels = Recording.InputChannelCount;
+                int visibleTiles = VisibleTileCount;
                 Color zeroColor = Palette.At(scale.Unit(0));
-                for (int index = 0; index < tiles.Length; index++)
+                for (int index = 0; index < visibleTiles; index++)
                 {
                     bool hasInput = index < inputChannels;
                     double value = hasInput ? Recording.VoltageAt(Position, index) : 0;
@@ -309,29 +399,37 @@ namespace SpaceSignal
             Theme.Prepare(g);
             g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
             Theme.Box(g, ClientRectangle, 4, Theme.Card, Theme.Line);
-            CachedLabel(g, "二维热力图", Theme.Heading, Theme.Text, new Rectangle(16, 6, 88, 32));
+            if (!ChartFullscreen)
+                CachedLabel(g, AccessibleName, Theme.Heading, Theme.Text, new Rectangle(16, 6, 88, 32));
             grid = Rectangle.Empty;
             compactGrid = false;
-            Rectangle plot = new Rectangle(10, 43, Width - 20, Height - 53 - bottomInset);
+            int plotTop = ChartFullscreen ? 10 : ChartHeaderHeight + 1;
+            Rectangle plot = new Rectangle(10, plotTop, Width - 20, Height - plotTop - 10 - bottomInset);
             if (Recording == null || plot.Width < 140 || plot.Height < 94)
                 return;
 
             Theme.Box(g, plot, 3, Theme.Plot, Theme.Line);
-            int legendWidth = plot.Width < 350 ? 84 : 105;
-            int gridWidth = plot.Width - legendWidth;
-            double pitch = Math.Min((gridWidth - 46) / (double)Recording.Columns,
-                (plot.Height - 58) / (double)Recording.Rows);
+            int gridWidth = plot.Width - LegendPanelWidth;
+            int legendHeight = (int)Math.Round(plot.Height * 0.8);
+            int legendTop = plot.Top + (plot.Height - legendHeight) / 2;
+            DrawLegend(g, new Rectangle(plot.Left + gridWidth + 6, legendTop + 24, LegendBarWidth, legendHeight - 33));
+
+            var sourceSize = new Size(Recording.Columns, Recording.Rows);
+            displayGridSize = Orientation.DisplaySize(sourceSize);
+            double pitch = Math.Min((gridWidth - 46) / (double)displayGridSize.Width,
+                (plot.Height - 58) / (double)displayGridSize.Height);
             if (pitch < 1)
             {
-                CachedLabel(g, "放大窗口查看网格", Theme.Caption, Theme.Muted, plot, StringAlignment.Center);
+                CachedLabel(g, "放大窗口查看网格", Theme.Caption, Theme.Muted,
+                    new Rectangle(plot.Location, new Size(gridWidth, plot.Height)), StringAlignment.Center);
                 return;
             }
 
             // Keep whole-pixel tiles in roomy layouts. Dense layouts distribute the leftover pixels across the grid.
             if (pitch >= 16)
                 pitch = Math.Floor(pitch);
-            int pixelWidth = (int)Math.Round(pitch * Recording.Columns);
-            int pixelHeight = (int)Math.Round(pitch * Recording.Rows);
+            int pixelWidth = (int)Math.Round(pitch * displayGridSize.Width);
+            int pixelHeight = (int)Math.Round(pitch * displayGridSize.Height);
             compactGrid = HasMultipleCells && pitch < 62;
             hasTileLabels = HasMultipleCells
                 ? pitch >= 34 || (pitch >= 20 && Recording.InputChannelCount < Recording.Channels.Length)
@@ -351,8 +449,9 @@ namespace SpaceSignal
             for (int index = 0; index < tiles.Length; index++)
             {
                 SensorPosition channel = Recording.Channels[index];
-                tiles[index] = Rectangle.FromLTRB(ColumnEdge(channel.Column), RowEdge(channel.Row),
-                    ColumnEdge(channel.Column + 1), RowEdge(channel.Row + 1));
+                Point cell = Orientation.ToDisplay(new Point(channel.Column, channel.Row), sourceSize);
+                tiles[index] = Rectangle.FromLTRB(ColumnEdge(cell.X), RowEdge(cell.Y),
+                    ColumnEdge(cell.X + 1), RowEdge(cell.Y + 1));
             }
             using (var background = new SolidBrush(Theme.Background))
             using (var border = new Pen(Theme.Axis))
@@ -361,42 +460,45 @@ namespace SpaceSignal
                 g.DrawRectangle(border, grid.X - 1, grid.Y - 1, grid.Width + 1, grid.Height + 1);
             }
 
+            DrawAxisLabels(g, sourceSize, pitch);
+        }
+
+        private void DrawAxisLabels(Graphics g, Size sourceSize, double pitch)
+        {
+            bool swapped = Orientation.SwapsAxes;
             int columnInterval = (int)Math.Ceiling(34 / pitch);
-            int columnLabels = (Recording.Columns - 1) / columnInterval + 1;
+            int columnLabels = (displayGridSize.Width - 1) / columnInterval + 1;
             for (int label = 0; label < columnLabels; label++)
             {
-                int col = GridLabelCell(label, columnLabels, Recording.Columns);
+                int col = GridLabelCell(label, columnLabels, displayGridSize.Width);
                 int x = (ColumnEdge(col) + ColumnEdge(col + 1)) / 2;
-                CachedLabel(g, "X" + (col + 1), Theme.Tick, Theme.Muted,
+                Point source = Orientation.ToSource(new Point(col, 0), sourceSize);
+                string text = swapped ? "Y" + (source.Y + 1) : "X" + (source.X + 1);
+                CachedLabel(g, text, Theme.Tick, Theme.Muted,
                     new Rectangle(x - 18, grid.Bottom + 8, 36, 16), StringAlignment.Center);
             }
             int rowInterval = (int)Math.Ceiling(16 / pitch);
-            int rowLabels = (Recording.Rows - 1) / rowInterval + 1;
+            int rowLabels = (displayGridSize.Height - 1) / rowInterval + 1;
             for (int label = 0; label < rowLabels; label++)
             {
-                int row = GridLabelCell(label, rowLabels, Recording.Rows);
+                int row = GridLabelCell(label, rowLabels, displayGridSize.Height);
                 int y = (RowEdge(row) + RowEdge(row + 1)) / 2;
-                CachedLabel(g, "Y" + (row + 1), Theme.Tick, Theme.Muted,
+                Point source = Orientation.ToSource(new Point(0, row), sourceSize);
+                string text = swapped ? "X" + (source.X + 1) : "Y" + (source.Y + 1);
+                CachedLabel(g, text, Theme.Tick, Theme.Muted,
                     new Rectangle(grid.X - 41, y - 8, 31, 16), StringAlignment.Far);
             }
-
-            int legendMinimum = Math.Min(150, plot.Height - 54);
-            int legendHeight = Math.Max(legendMinimum, grid.Height - 24);
-            int legendTop = grid.Height - 24 >= legendMinimum
-                ? grid.Top + 20 : plot.Top + (plot.Height - legendHeight) / 2 + 4;
-            int legendLeft = Math.Min(plot.Right - legendWidth + 6, grid.Right + 28);
-            DrawLegend(g, new Rectangle(legendLeft, legendTop, 13, legendHeight));
         }
 
         private int ColumnEdge(int column)
         {
             // Round the boundary up to match ChannelUnder's division at every pixel.
-            return grid.Left + (column * grid.Width + Recording.Columns - 1) / Recording.Columns;
+            return grid.Left + (column * grid.Width + displayGridSize.Width - 1) / displayGridSize.Width;
         }
 
         private int RowEdge(int row)
         {
-            return grid.Top + (row * grid.Height + Recording.Rows - 1) / Recording.Rows;
+            return grid.Top + (row * grid.Height + displayGridSize.Height - 1) / displayGridSize.Height;
         }
 
         private static Rectangle TileFill(Rectangle tile)
@@ -489,7 +591,7 @@ namespace SpaceSignal
         {
             get
             {
-                int readingWidth = Math.Max(0, Width - HeaderReadingLeft - HeaderButtonInset);
+                int readingWidth = Math.Max(0, Width - HeaderReadingLeft - headerButtonInset);
                 return new Rectangle(HeaderReadingLeft, 6, readingWidth, 32);
             }
         }
@@ -497,7 +599,7 @@ namespace SpaceSignal
         private void DrawCompactReading(Graphics g)
         {
             int index = hoveredChannel >= 0 ? hoveredChannel : SelectedChannel;
-            if (index < 0 || index >= Recording.Channels.Length)
+            if (index < 0 || index >= VisibleTileCount)
                 return;
             SensorPosition sensor = Recording.Channels[index];
             string coordinates = string.Format(CultureInfo.InvariantCulture, "X{0}Y{1}",
@@ -523,6 +625,7 @@ namespace SpaceSignal
         protected override void OnRecordingChanged() { ClearGridLayout(); }
         protected override void OnPaletteChanged() { ClearBackdrop(); }
         protected override void OnScaleChanged() { ClearBackdrop(); }
+        protected override void OnChartFullscreenChanged() { ClearGridLayout(); }
 
         protected override void OnSizeChanged(EventArgs e)
         {
@@ -533,6 +636,7 @@ namespace SpaceSignal
         private void ClearGridLayout()
         {
             grid = Rectangle.Empty;
+            displayGridSize = Size.Empty;
             hoveredChannel = -1;
             ClearBackdrop();
         }
@@ -570,11 +674,12 @@ namespace SpaceSignal
 
         private int ChannelUnder(Point location)
         {
-            if (!HasMultipleCells || !grid.Contains(location))
+            if (!HasMultipleCells || !grid.Contains(location) || IsFullscreenHeaderAt(location))
                 return -1;
-            int column = (location.X - grid.X) * Recording.Columns / grid.Width;
-            int row = (location.Y - grid.Y) * Recording.Rows / grid.Height;
-            return Recording.ChannelAt(column, row);
+            int column = (location.X - grid.X) * displayGridSize.Width / grid.Width;
+            int row = (location.Y - grid.Y) * displayGridSize.Height / grid.Height;
+            Point source = Orientation.ToSource(new Point(column, row), new Size(Recording.Columns, Recording.Rows));
+            return Recording.RenderChannelAt(source.X, source.Y, skipEmptyChannels);
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
@@ -595,14 +700,14 @@ namespace SpaceSignal
             if (hoveredChannel == channel)
                 return;
             hoveredChannel = channel;
-            if (compactGrid)
+            if (compactGrid && (!ChartFullscreen || FullscreenHeaderVisible))
                 Invalidate(CompactReadingBounds);
         }
 
         protected override void OnMouseDown(MouseEventArgs e)
         {
             base.OnMouseDown(e);
-            if (e.Button != MouseButtons.Left || !grid.Contains(e.Location))
+            if (e.Button != MouseButtons.Left || !grid.Contains(e.Location) || IsFullscreenHeaderAt(e.Location))
                 return;
             Focus();
             int channel = ChannelUnder(e.Location);
@@ -651,14 +756,15 @@ namespace SpaceSignal
 
     internal sealed class SurfaceView : SignalCanvas
     {
-        private const int PlaybackPerformanceThreshold = 400;
         private const double DefaultAzimuth = 35;
         private const double DefaultTilt = 29;
+        private const int CameraGuideInset = 34;
         private readonly Timer cameraTimer;
         private readonly BackgroundSurfaceRenderer backgroundRenderer;
         private readonly List<SurfaceFace> columnFaces = new List<SurfaceFace>();
         private readonly PointF[] columnPoints = new PointF[4];
         private static readonly Comparison<SurfaceFace> FaceOrder = (left, right) => left.Depth.CompareTo(right.Depth);
+        private double[] columnUnits;
         private double azimuth;
         private double tilt;
         private double zoom;
@@ -669,8 +775,13 @@ namespace SpaceSignal
         private long cameraInterval = Stopwatch.Frequency / 30;
         private long lastCameraRefresh;
         private bool cameraPaintPending;
-        private bool expanded;
         private bool playbackActive;
+        private bool reducePlaybackQuality = VisualizationSettings.Default.ReducePlaybackQuality;
+        private int playbackQualityThreshold = VisualizationSettings.Default.PlaybackQualityThreshold;
+        private bool gpuEnabled;
+        private bool gpuInitializationAttempted;
+        private string gpuAdapterId = string.Empty;
+        private GpuSurfaceRenderer gpuRenderer;
         private bool sceneDirty = true;
         private double[] voltageLevels = new double[0];
         private Rectangle plot;
@@ -696,12 +807,47 @@ namespace SpaceSignal
 
         public void ResetView()
         {
-            CancelPlaybackRendering();
             azimuth = StartingAzimuth(Recording);
             tilt = DefaultTilt;
             zoom = 1;
             panX = 0;
             panY = 0;
+            RefreshCameraNow();
+        }
+
+        public void SetViewAngles(double azimuth, double tilt)
+        {
+            this.azimuth = azimuth;
+            this.tilt = tilt;
+            RefreshCameraNow();
+        }
+
+        public void RotateClockwise()
+        {
+            // With screen Y pointing down, positive azimuth rotates X toward Y in the top view.
+            SetViewAngles(Math.IEEERemainder(azimuth + 90, 360), tilt);
+        }
+
+        public void FitView(int badgeTop)
+        {
+            if (Recording == null || plot.Width < 110 || plot.Height < 100)
+                return;
+            Rectangle scene = GetScene();
+            var camera = new Projection(scene, Recording, DisplayScale, azimuth, tilt, 1, 0, 0);
+            int bottom = Math.Min(plot.Bottom - CameraGuideInset, badgeTop) - 2;
+            int availableHeight = bottom - plot.Top - 10;
+            var target = new Size((int)(0.9 * plot.Width), Math.Min((int)(0.9 * plot.Height), availableHeight));
+            double fittedHeight;
+            zoom = camera.FitZoom(target, out fittedHeight);
+            double centerY = Math.Min(plot.Top + plot.Height * 0.5, bottom - fittedHeight * 0.5);
+            panX = 0;
+            panY = (centerY - scene.Top) / scene.Height - 0.5;
+            RefreshCameraNow();
+        }
+
+        private void RefreshCameraNow()
+        {
+            CancelPlaybackRendering();
             cameraTimer.Stop();
             lastCameraRefresh = 0;
             cameraPaintPending = true;
@@ -725,25 +871,54 @@ namespace SpaceSignal
                 RefreshCameraWhenDue();
         }
 
-        public void SetExpanded(bool value)
+        protected override void OnChartFullscreenChanged()
         {
-            if (expanded == value)
+            CancelPlaybackRendering();
+            sceneDirty = true;
+            plot = GetPlot();
+        }
+
+        public void SetDisplayOptions(bool showGrid, bool showVertices, bool markMissingVertices, bool showContours = false,
+            bool skipEmptyChannels = false)
+        {
+            if (displayOptions.ShowGrid == showGrid && displayOptions.ShowVertices == showVertices &&
+                displayOptions.MarkMissingVertices == markMissingVertices && displayOptions.ShowContours == showContours &&
+                displayOptions.SkipEmptyChannels == skipEmptyChannels)
                 return;
             CancelPlaybackRendering();
-            expanded = value;
             MarkSceneDirty();
+            displayOptions = new SurfaceDisplayOptions(showGrid, showVertices, markMissingVertices, showContours,
+                skipEmptyChannels: skipEmptyChannels);
             Invalidate();
         }
 
-        public void SetDisplayOptions(bool showGrid, bool showVertices, bool markMissingVertices, bool showContours = false)
+        public void SetPlaybackQuality(bool reduce, int threshold)
         {
-            if (displayOptions.ShowGrid == showGrid && displayOptions.ShowVertices == showVertices &&
-                displayOptions.MarkMissingVertices == markMissingVertices && displayOptions.ShowContours == showContours)
+            if (reducePlaybackQuality == reduce && playbackQualityThreshold == threshold)
                 return;
+            reducePlaybackQuality = reduce;
+            playbackQualityThreshold = threshold;
             CancelPlaybackRendering();
-            MarkSceneDirty();
-            displayOptions = new SurfaceDisplayOptions(showGrid, showVertices, markMissingVertices, showContours);
+            MarkVisualChange();
             Invalidate();
+        }
+
+        public void SetGpuOptions(bool enabled, string adapterId)
+        {
+            adapterId = adapterId ?? string.Empty;
+            if (gpuEnabled == enabled && gpuAdapterId == adapterId)
+                return;
+            bool redraw = gpuEnabled || enabled;
+            gpuEnabled = enabled;
+            gpuAdapterId = adapterId;
+            gpuInitializationAttempted = false;
+            ReleaseGpuRenderer();
+            if (redraw)
+            {
+                backgroundRenderer.SetGpuOptions(enabled, adapterId);
+                MarkVisualChange();
+                Invalidate();
+            }
         }
 
         public void SetRenderStyle(SurfaceStyle style)
@@ -751,6 +926,8 @@ namespace SpaceSignal
             if (renderStyle == style)
                 return;
             CancelPlaybackRendering();
+            if (gpuRenderer == null)
+                gpuInitializationAttempted = false;
             renderStyle = style;
             MarkVisualChange();
             Invalidate();
@@ -774,8 +951,8 @@ namespace SpaceSignal
         {
             get
             {
-                return playbackActive && renderStyle == SurfaceStyle.Mountain && Recording != null &&
-                    Recording.Columns * Recording.Rows > PlaybackPerformanceThreshold;
+                return reducePlaybackQuality && playbackActive && renderStyle == SurfaceStyle.Mountain &&
+                    Recording != null && Recording.Columns * Recording.Rows > playbackQualityThreshold;
             }
         }
 
@@ -783,10 +960,9 @@ namespace SpaceSignal
         {
             get
             {
-                return UsePlaybackPerformance
-                    ? new SurfaceDisplayOptions(displayOptions.ShowGrid, displayOptions.ShowVertices,
-                        displayOptions.MarkMissingVertices, displayOptions.ShowContours, playbackPerformance: true)
-                    : displayOptions;
+                return new SurfaceDisplayOptions(displayOptions.ShowGrid, displayOptions.ShowVertices,
+                    displayOptions.MarkMissingVertices, displayOptions.ShowContours, UsePlaybackPerformance,
+                    displayOptions.SkipEmptyChannels);
             }
         }
 
@@ -814,6 +990,7 @@ namespace SpaceSignal
             if (mesh != null)
                 mesh.Dispose();
             mesh = new SurfaceMesh(Recording);
+            columnUnits = null;
             ResetView();
         }
 
@@ -832,7 +1009,7 @@ namespace SpaceSignal
         protected override void OnPaletteChanged()
         {
             CancelPlaybackRendering();
-            if (expanded)
+            if (ChartFullscreen)
                 sceneDirty = true;
         }
 
@@ -865,6 +1042,7 @@ namespace SpaceSignal
                     cameraTimer.Dispose();
                 if (backgroundRenderer != null)
                     backgroundRenderer.Dispose();
+                ReleaseGpuRenderer();
                 if (mesh != null)
                 {
                     mesh.Dispose();
@@ -882,28 +1060,40 @@ namespace SpaceSignal
             if (sceneDirty)
                 RefreshScene();
             Graphics g = e.Graphics;
+            if (FullscreenHeaderVisible && e.ClipRectangle.Bottom <= ChartHeaderHeight)
+            {
+                DrawFullscreenHeader(g, e.ClipRectangle);
+                return;
+            }
             g.DrawImageUnscaled(sceneBackdrop, Point.Empty);
             if (projection == null)
             {
                 cameraPaintPending = false;
+                DrawFullscreenHeader(g, e.ClipRectangle);
                 return;
             }
+            if (!e.ClipRectangle.IntersectsWith(plot))
+                return;
 
             if (!backgroundRenderer.TryDraw(g, Position, SelectedChannel))
             {
                 Theme.Prepare(g);
                 GraphicsState state = g.Save();
-                g.SetClip(Rectangle.Inflate(plot, -2, -2));
-                if (renderStyle == SurfaceStyle.Columns ||
-                    (renderStyle == SurfaceStyle.Faceted && !HasMultipleCells))
-                    DrawCells(g, projection);
+                Rectangle plotClip = Rectangle.Inflate(plot, -2, -2);
+                g.SetClip(plotClip, CombineMode.Intersect);
+                if (renderStyle == SurfaceStyle.Columns)
+                    DrawCells(g, projection, plotClip);
                 else if (meshBounds.Width > 0 && meshBounds.Height > 0)
-                    mesh.Draw(g, Position, SelectedChannel, Palette, projection, renderStyle, meshBounds, RenderOptions);
+                {
+                    if (!TryDrawGpu(g, meshBounds))
+                        mesh.Draw(g, Position, SelectedChannel, Palette, projection, renderStyle, meshBounds, RenderOptions);
+                    else if (mesh.UsesMountainSurface(renderStyle))
+                        mesh.DrawVertices(g, Position, SelectedChannel, Palette, projection, renderStyle, RenderOptions);
+                }
                 g.Restore(state);
             }
             g.DrawImageUnscaled(sceneOverlay, Point.Empty);
-            if (!e.ClipRectangle.IntersectsWith(plot))
-                return;
+            DrawFullscreenHeader(g, e.ClipRectangle);
             cameraPaintPending = false;
             ReportDrawnFrame();
         }
@@ -916,7 +1106,8 @@ namespace SpaceSignal
 
         private Rectangle GetPlot()
         {
-            return new Rectangle(1, 42, Math.Max(0, Width - 2), Math.Max(0, Height - 43));
+            int top = ChartFullscreen ? 1 : ChartHeaderHeight;
+            return new Rectangle(1, top, Math.Max(0, Width - 2), Math.Max(0, Height - top - 1));
         }
 
         private Rectangle GetScene()
@@ -948,7 +1139,8 @@ namespace SpaceSignal
                 Theme.Prepare(back);
                 back.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
                 Theme.Box(back, ClientRectangle, 4, Theme.Card, Theme.Line);
-                CachedLabel(back, "三维曲面图", Theme.Heading, Theme.Text, new Rectangle(16, 6, 192, 32));
+                if (!ChartFullscreen)
+                    CachedLabel(back, AccessibleName, Theme.Heading, Theme.Text, new Rectangle(16, 6, 192, 32));
                 if (hasPlot)
                 {
                     using (var fill = new LinearGradientBrush(plot, Theme.Scene, Theme.Hex(0x2C312F), LinearGradientMode.Vertical))
@@ -970,9 +1162,9 @@ namespace SpaceSignal
                     overlay.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
                     overlay.SetClip(Rectangle.Inflate(plot, -2, -2));
                     DrawAxisLabels(overlay, projection);
-                    if (expanded)
+                    if (ChartFullscreen)
                         DrawExpandedLegend(overlay);
-                    var guide = new Rectangle(plot.Right - 246, plot.Bottom - 34, 234, 23);
+                    var guide = new Rectangle(plot.Right - 246, plot.Bottom - CameraGuideInset, 234, 23);
                     Theme.Box(overlay, guide, 3, Theme.Scene, Theme.SceneGrid);
                     CachedLabel(overlay, "左拖旋转  ·  右拖平移  ·  滚轮缩放", Theme.Caption, Theme.SceneText,
                         guide, StringAlignment.Center);
@@ -1005,18 +1197,20 @@ namespace SpaceSignal
             using (var fill = new SolidBrush(Theme.SceneFloor))
             using (var reference = new Pen(Theme.SceneGrid))
             using (var axis = new Pen(Theme.SceneAxis))
-            using (var back = new Pen(Theme.Hex(0x6F7A72)) { DashStyle = DashStyle.Dash })
             {
                 g.FillPolygon(fill, floor);
-                if (!displayOptions.ShowGrid)
-                    return;
-                for (double column = Math.Ceiling(-outerX * 2) / 2; column < outerX; column += 0.5)
-                    g.DrawLine(reference, camera.Point(column, -outerY, 0), camera.Point(column, outerY, 0));
-                for (double row = Math.Ceiling(-outerY * 2) / 2; row < outerY; row += 0.5)
-                    g.DrawLine(reference, camera.Point(-outerX, row, 0), camera.Point(outerX, row, 0));
+                if (displayOptions.ShowGrid)
+                {
+                    for (double column = Math.Ceiling(-outerX * 2) / 2; column < outerX; column += 0.5)
+                        g.DrawLine(reference, camera.Point(column, -outerY, 0), camera.Point(column, outerY, 0));
+                    for (double row = Math.Ceiling(-outerY * 2) / 2; row < outerY; row += 0.5)
+                        g.DrawLine(reference, camera.Point(-outerX, row, 0), camera.Point(outerX, row, 0));
+                }
                 g.DrawPolygon(reference, floor);
                 g.DrawPolygon(axis, FloorCorners(camera, x, y));
 
+                if (!displayOptions.ShowGrid)
+                    return;
                 for (int index = 1; index < Recording.Columns; index++)
                 {
                     double column = index - x;
@@ -1027,7 +1221,11 @@ namespace SpaceSignal
                     double row = index - y;
                     g.DrawLine(axis, camera.Point(-x, row, 0), camera.Point(x, row, 0));
                 }
-
+            }
+            if (!camera.ShowsVoltageAxis)
+                return;
+            using (var back = new Pen(Theme.Hex(0x6F7A72)) { DashStyle = DashStyle.Dash })
+            {
                 foreach (double voltage in voltageLevels)
                 {
                     double z = camera.Height(voltage);
@@ -1067,6 +1265,15 @@ namespace SpaceSignal
 
         private void DrawAxisLabels(Graphics g, Projection camera)
         {
+            if (camera.ShowsVoltageAxis)
+                DrawVoltageAxis(g, camera);
+            var gridLabels = new List<Rectangle>(16);
+            DrawGridLabels(g, camera, true, gridLabels);
+            DrawGridLabels(g, camera, false, gridLabels);
+        }
+
+        private void DrawVoltageAxis(Graphics g, Projection camera)
+        {
             VoltageScale scale = DisplayScale;
             double axisX = camera.LeftX;
             double axisY = camera.LeftY;
@@ -1079,15 +1286,15 @@ namespace SpaceSignal
                 {
                     PointF point = camera.Point(axisX, axisY, camera.Height(voltage));
                     g.DrawLine(axis, point.X - 4, point.Y, point.X, point.Y);
-                    CachedLabel(g, SignalFormat.VoltageTick(voltage, scale), Theme.Tick, Theme.SceneText,
-                        new Rectangle((int)point.X - 83, (int)point.Y - 8, 74, 16), StringAlignment.Far);
+                    string label = SignalFormat.VoltageTick(voltage, scale);
+                    bool fitsOnLeft = point.X - 9 - g.MeasureString(label, Theme.Tick).Width >= plot.Left + 2;
+                    int labelX = fitsOnLeft ? (int)point.X - 83 : (int)point.X + 6;
+                    CachedLabel(g, label, Theme.Tick, Theme.SceneText, new Rectangle(labelX, (int)point.Y - 8, 74, 16),
+                        fitsOnLeft ? StringAlignment.Far : StringAlignment.Near);
                 }
             }
-            CachedLabel(g, "V", Theme.Tick, Theme.SceneText, new Rectangle((int)top.X - 14, (int)top.Y - 20, 24, 16));
-
-            var gridLabels = new List<Rectangle>(16);
-            DrawGridLabels(g, camera, true, gridLabels);
-            DrawGridLabels(g, camera, false, gridLabels);
+            CachedLabel(g, "V", Theme.Tick, Theme.SceneText,
+                new Rectangle((int)top.X - 14, Math.Max(plot.Top + 2, (int)top.Y - 20), 24, 16));
         }
 
         private void DrawGridLabels(Graphics g, Projection camera, bool columns, List<Rectangle> placed)
@@ -1103,6 +1310,8 @@ namespace SpaceSignal
             const int labelHeight = 18;
             double step = Math.Max(Math.Abs(next.X - first.X) / labelWidth,
                 Math.Abs(next.Y - first.Y) / labelHeight);
+            if (step == 0)
+                return;
             int stride = Math.Max((count + 7) / 8, (int)Math.Min(count, Math.Ceiling(1 / step)));
             int labelCount = (count - 1) / stride + 1;
             Rectangle clip = Rectangle.Inflate(plot, -2, -2);
@@ -1121,91 +1330,240 @@ namespace SpaceSignal
             }
         }
 
-        private void DrawCells(Graphics g, Projection camera)
+        private void DrawCells(Graphics g, Projection camera, Rectangle bounds)
+        {
+            columnFaces.Clear();
+            bool joined = renderStyle == SurfaceStyle.Columns && Recording.Scale.Minimum < 0;
+            double zero = camera.Unit(0);
+            if (joined)
+                BuildJoinedColumns(camera, zero);
+            else
+                BuildSpacedColumns(camera, zero);
+
+            if (!TryDrawGpu(g, bounds, columns: true))
+            {
+                SmoothingMode smoothing = g.SmoothingMode;
+                // Shared edges must cover the background exactly once.
+                if (joined)
+                    g.SmoothingMode = SmoothingMode.None;
+                DrawColumnFaces(g, null);
+                g.SmoothingMode = smoothing;
+            }
+            mesh.DrawVertices(g, Position, SelectedChannel, Palette, camera, renderStyle, RenderOptions);
+        }
+
+        private void BuildSpacedColumns(Projection camera, double zero)
         {
             const double gap = 0.075;
-            columnFaces.Clear();
-            using (var dash = new Pen(Theme.Scene) { DashStyle = DashStyle.Dot })
+            int count = displayOptions.SkipEmptyChannels ? Recording.InputChannelCount : Recording.Channels.Length;
+            for (int channel = 0; channel < count; channel++)
             {
-                for (int channel = 0; channel < Recording.Channels.Length; channel++)
+                SensorPosition position = Recording.Channels[channel];
+                double unit = camera.Unit(Recording.VoltageAt(Position, channel));
+                Color heat = Palette.At(unit);
+                double x0 = position.Column - camera.HalfX + gap;
+                double x1 = x0 + 1 - 2 * gap;
+                double y0 = position.Row - camera.HalfY + gap;
+                double y1 = y0 + 1 - 2 * gap;
+                AddColumnCap(camera, x0, y0, x1, y1, unit, heat, drawBorder: true);
+                if (unit != zero)
                 {
-                    SensorPosition position = Recording.Channels[channel];
-                    double value = Recording.VoltageAt(Position, channel);
-                    double unit = camera.Unit(value);
-                    double z = camera.HeightAt(unit);
-                    Color heat = Palette.At(unit);
-                    double x0 = position.Column - camera.HalfX + gap;
-                    double x1 = x0 + 1 - 2 * gap;
-                    double y0 = position.Row - camera.HalfY + gap;
-                    double y1 = y0 + 1 - 2 * gap;
-                    PointF p00 = camera.Point(x0, y0, z);
-                    PointF p10 = camera.Point(x1, y0, z);
-                    PointF p11 = camera.Point(x1, y1, z);
-                    PointF p01 = camera.Point(x0, y1, z);
-
-                    double topDepth = camera.Depth((x0 + x1) / 2, (y0 + y1) / 2, z);
-                    columnFaces.Add(new SurfaceFace(p00, p10, p11, p01, heat, topDepth, true));
-                    if (z > 0 || (z < 0 && displayOptions.ShowContours))
-                    {
-                        double xFace = camera.FrontX > 0 ? x1 : x0;
-                        double yFace = camera.FrontY > 0 ? y1 : y0;
-                        AddSide(columnFaces, camera, heat, xFace, y0, xFace, y1, unit, 0.45);
-                        AddSide(columnFaces, camera, heat, x0, yFace, x1, yFace, unit, 0.28);
-                    }
-                    if (z < 0 && displayOptions.ShowGrid)
-                    {
-                        dash.Color = Color.FromArgb(165, Theme.Mix(heat, Theme.SceneText, 0.38));
-                        g.DrawLine(dash, camera.Point(x0, y0, 0), p00);
-                        g.DrawLine(dash, camera.Point(x1, y0, 0), p10);
-                        g.DrawLine(dash, camera.Point(x1, y1, 0), p11);
-                        g.DrawLine(dash, camera.Point(x0, y1, 0), p01);
-                    }
+                    double xFace = camera.FrontX > 0 ? x1 : x0;
+                    double yFace = camera.FrontY > 0 ? y1 : y0;
+                    AddColumnSide(camera, xFace, y0, xFace, y1, zero, unit, heat, 0.45, drawBorder: true);
+                    AddColumnSide(camera, x0, yFace, x1, yFace, zero, unit, heat, 0.28, drawBorder: true);
                 }
             }
-
             columnFaces.Sort(FaceOrder);
-            using (var brush = new SolidBrush(Theme.Scene))
-            using (var edge = new Pen(Theme.Scene))
-            using (var contour = displayOptions.ShowContours ? new Pen(Theme.SceneText, 1.4f) : null)
+        }
+
+        private void BuildJoinedColumns(Projection camera, double zero)
+        {
+            bool skipEmptyChannels = displayOptions.SkipEmptyChannels;
+            if (columnUnits == null)
+                columnUnits = new double[Recording.Channels.Length];
+            int count = skipEmptyChannels ? Recording.InputChannelCount : columnUnits.Length;
+            for (int channel = 0; channel < count; channel++)
+                columnUnits[channel] = camera.Unit(Recording.VoltageAt(Position, channel));
+
+            int columnStep = camera.FrontX > 0 ? 1 : -1;
+            int rowStep = camera.FrontY > 0 ? 1 : -1;
+            // Traversal follows the camera ray through the cells, independent of column height.
+            // A shared wall belongs to the nearer cell and is drawn before its cap.
+            for (int rowIndex = 0; rowIndex < Recording.Rows; rowIndex++)
             {
-                double baseUnit = camera.Unit(0);
+                int row = rowStep > 0 ? rowIndex : Recording.Rows - 1 - rowIndex;
+                double y0 = row - camera.HalfY;
+                double y1 = y0 + 1;
+                double farY = rowStep > 0 ? y0 : y1;
+                double nearY = rowStep > 0 ? y1 : y0;
+                for (int columnIndex = 0; columnIndex < Recording.Columns; columnIndex++)
+                {
+                    int column = columnStep > 0 ? columnIndex : Recording.Columns - 1 - columnIndex;
+                    int channel = Recording.RenderChannelAt(column, row, skipEmptyChannels);
+                    if (channel < 0)
+                        continue;
+                    double x0 = column - camera.HalfX;
+                    double x1 = x0 + 1;
+                    double farX = columnStep > 0 ? x0 : x1;
+                    double nearX = columnStep > 0 ? x1 : x0;
+                    double unit = columnUnits[channel];
+                    Color heat = Palette.At(unit);
+
+                    int farColumn = Recording.RenderChannelAt(column - columnStep, row, skipEmptyChannels);
+                    if (farColumn >= 0)
+                        AddColumnStep(camera, farX, y0, farX, y1, zero, unit, columnUnits[farColumn], 0.45);
+                    int farRow = Recording.RenderChannelAt(column, row - rowStep, skipEmptyChannels);
+                    if (farRow >= 0)
+                        AddColumnStep(camera, x0, farY, x1, farY, zero, unit, columnUnits[farRow], 0.28);
+
+                    AddColumnCap(camera, x0, y0, x1, y1, unit, heat, drawBorder: unit >= zero);
+                    if (unit != zero && Recording.RenderChannelAt(column + columnStep, row, skipEmptyChannels) < 0)
+                        AddColumnSide(camera, nearX, y0, nearX, y1, zero, unit, heat, 0.45, drawBorder: unit > zero);
+                    if (unit != zero && Recording.RenderChannelAt(column, row + rowStep, skipEmptyChannels) < 0)
+                        AddColumnSide(camera, x0, nearY, x1, nearY, zero, unit, heat, 0.28, drawBorder: unit > zero);
+                }
+            }
+        }
+
+        private void AddColumnStep(Projection camera, double x0, double y0, double x1, double y1,
+            double zero, double unit, double neighbor, double shade)
+        {
+            if (unit == neighbor)
+                return;
+            double low = Math.Min(unit, neighbor);
+            double high = Math.Max(unit, neighbor);
+            if (low < zero)
+                AddColumnSide(camera, x0, y0, x1, y1, low, Math.Min(high, zero), Palette.At(low), shade, drawBorder: false);
+            if (high > zero)
+                AddColumnSide(camera, x0, y0, x1, y1, Math.Max(low, zero), high, Palette.At(high), shade, drawBorder: false);
+        }
+
+        private void AddColumnCap(Projection camera, double x0, double y0, double x1, double y1,
+            double unit, Color heat, bool drawBorder)
+        {
+            double z = camera.HeightAt(unit);
+            columnFaces.Add(new SurfaceFace(camera.Point(x0, y0, z), camera.Point(x1, y0, z),
+                camera.Point(x1, y1, z), camera.Point(x0, y1, z), heat,
+                camera.Depth((x0 + x1) / 2, (y0 + y1) / 2, z), true, drawBorder));
+        }
+
+        private void AddColumnSide(Projection camera, double x0, double y0, double x1, double y1,
+            double firstUnit, double secondUnit, Color heat, double shade, bool drawBorder)
+        {
+            double firstZ = camera.HeightAt(firstUnit);
+            double secondZ = camera.HeightAt(secondUnit);
+            columnFaces.Add(new SurfaceFace(camera.Point(x0, y0, firstZ), camera.Point(x1, y1, firstZ),
+                camera.Point(x1, y1, secondZ), camera.Point(x0, y0, secondZ), Theme.Mix(heat, Theme.Scene, shade),
+                camera.Depth((x0 + x1) / 2, (y0 + y1) / 2, (firstZ + secondZ) / 2),
+                false, drawBorder, firstUnit, secondUnit));
+        }
+
+        private bool TryDrawGpu(Graphics graphics, Rectangle bounds, bool columns = false)
+        {
+            if (!gpuEnabled)
+                return false;
+            if (!gpuInitializationAttempted)
+            {
+                gpuInitializationAttempted = true;
+                gpuRenderer = GpuSurfaceRenderer.TryCreate(gpuAdapterId);
+            }
+            if (gpuRenderer == null)
+                return false;
+
+            try
+            {
+                if (columns)
+                {
+                    if (!gpuRenderer.Begin(bounds))
+                        return false;
+                    DrawColumnFaces(null, gpuRenderer);
+                }
+                else if (!mesh.QueueGpu(gpuRenderer, Position, SelectedChannel, Palette, projection, renderStyle, bounds, RenderOptions))
+                {
+                    return false;
+                }
+                if (gpuRenderer.TryDraw(graphics))
+                    return true;
+            }
+            catch (OutOfMemoryException)
+            {
+                // A growing GPU batch can fail before it is submitted.
+            }
+
+            ReleaseGpuRenderer();
+            return false;
+        }
+
+        private void ReleaseGpuRenderer()
+        {
+            if (gpuRenderer != null)
+            {
+                gpuRenderer.Dispose();
+                gpuRenderer = null;
+            }
+        }
+
+        private void DrawColumnFaces(Graphics g, GpuSurfaceRenderer gpu)
+        {
+            const float contourWidth = 1.4f;
+            using (var brush = gpu == null ? new SolidBrush(Theme.Scene) : null)
+            using (var edge = gpu == null && displayOptions.ShowGrid ? new Pen(Theme.Scene) : null)
+            using (var contour = gpu == null && displayOptions.ShowContours ? new Pen(Theme.SceneText, contourWidth) : null)
+            {
                 foreach (SurfaceFace face in columnFaces)
                 {
-                    brush.Color = face.Color;
-                    edge.Color = Theme.Mix(face.Color, face.IsTop ? Theme.SceneText : Theme.Scene, 0.40);
-                    columnPoints[0] = face.A;
-                    columnPoints[1] = face.B;
-                    columnPoints[2] = face.C;
-                    columnPoints[3] = face.D;
-                    if (face.IsTop || face.TopUnit > baseUnit)
+                    if (gpu == null)
                     {
+                        brush.Color = face.Color;
+                        columnPoints[0] = face.A;
+                        columnPoints[1] = face.B;
+                        columnPoints[2] = face.C;
+                        columnPoints[3] = face.D;
                         g.FillPolygon(brush, columnPoints);
-                        if (displayOptions.ShowGrid)
-                            g.DrawPolygon(edge, columnPoints);
                     }
-                    if (!face.IsTop && contour != null)
+                    else
                     {
-                        contour.Color = face.TopUnit < baseUnit ? Theme.SceneText : ContourLines.Ink(face.Color);
+                        gpu.AddQuad(face.A, face.B, face.C, face.D, face.Color);
+                    }
+                    if (displayOptions.ShowGrid && face.DrawBorder)
+                    {
+                        Color lineColor = Theme.Mix(face.Color, face.IsTop ? Theme.SceneText : Theme.Scene, 0.40);
+                        if (gpu == null)
+                        {
+                            edge.Color = lineColor;
+                            g.DrawPolygon(edge, columnPoints);
+                        }
+                        else
+                        {
+                            gpu.AddStroke(face.A, face.B, 1, lineColor);
+                            gpu.AddStroke(face.B, face.C, 1, lineColor);
+                            gpu.AddStroke(face.C, face.D, 1, lineColor);
+                            gpu.AddStroke(face.D, face.A, 1, lineColor);
+                        }
+                    }
+                    if (!face.IsTop && displayOptions.ShowContours)
+                    {
+                        Color lineColor = ContourLines.Ink(face.Color);
+                        if (contour != null)
+                            contour.Color = lineColor;
                         for (int i = 1; i < ContourLines.Divisions; i++)
                         {
                             double level = i / (double)ContourLines.Divisions;
-                            double t = (level - baseUnit) / (face.TopUnit - baseUnit);
-                            if (t >= 0 && t <= 1)
-                                g.DrawLine(contour, ContourLines.Between(face.A, face.D, t), ContourLines.Between(face.B, face.C, t));
+                            double t = (level - face.FirstUnit) / (face.SecondUnit - face.FirstUnit);
+                            if (t >= 0 && t <= 1 && (face.DrawBorder || t > 0))
+                            {
+                                PointF a = ContourLines.Between(face.A, face.D, t);
+                                PointF b = ContourLines.Between(face.B, face.C, t);
+                                if (gpu == null)
+                                    g.DrawLine(contour, a, b);
+                                else
+                                    gpu.AddStroke(a, b, contourWidth, lineColor);
+                            }
                         }
                     }
                 }
             }
-            mesh.DrawVertices(g, Position, SelectedChannel, Palette, camera, renderStyle, displayOptions);
-        }
-
-        private static void AddSide(List<SurfaceFace> faces, Projection camera, Color heat,
-            double x0, double y0, double x1, double y1, double unit, double shade)
-        {
-            double z = camera.HeightAt(unit);
-            faces.Add(new SurfaceFace(camera.Point(x0, y0, 0), camera.Point(x1, y1, 0),
-                camera.Point(x1, y1, z), camera.Point(x0, y0, z), Theme.Mix(heat, Theme.Scene, shade),
-                camera.Depth((x0 + x1) / 2, (y0 + y1) / 2, z / 2), false, unit));
         }
 
         private static double[] AxisLevels(VoltageScale scale)
@@ -1232,7 +1590,7 @@ namespace SpaceSignal
         protected override void OnMouseDown(MouseEventArgs e)
         {
             base.OnMouseDown(e);
-            if (dragButton != MouseButtons.None || !plot.Contains(e.Location) ||
+            if (dragButton != MouseButtons.None || !plot.Contains(e.Location) || IsFullscreenHeaderAt(e.Location) ||
                 (e.Button != MouseButtons.Left && e.Button != MouseButtons.Right && e.Button != MouseButtons.Middle))
                 return;
             Focus();
@@ -1247,7 +1605,7 @@ namespace SpaceSignal
             base.OnMouseMove(e);
             if (dragButton == MouseButtons.None)
             {
-                Cursor = plot.Contains(e.Location) ? Cursors.Hand : Cursors.Default;
+                Cursor = plot.Contains(e.Location) && !IsFullscreenHeaderAt(e.Location) ? Cursors.Hand : Cursors.Default;
                 return;
             }
             MoveCamera(e.Location);
@@ -1268,19 +1626,20 @@ namespace SpaceSignal
             if (!Capture)
             {
                 dragButton = MouseButtons.None;
-                Cursor = plot.Contains(PointToClient(MousePosition)) ? Cursors.Hand : Cursors.Default;
+                Point location = PointToClient(MousePosition);
+                Cursor = plot.Contains(location) && !IsFullscreenHeaderAt(location) ? Cursors.Hand : Cursors.Default;
             }
         }
 
         protected override void OnMouseWheel(MouseEventArgs e)
         {
             base.OnMouseWheel(e);
-            if (!plot.Contains(e.Location))
+            if (!plot.Contains(e.Location) || IsFullscreenHeaderAt(e.Location))
                 return;
             Rectangle scene = GetScene();
             if (scene.Width <= 0 || scene.Height <= 0)
                 return;
-            double nextZoom = Math.Max(0.55, Math.Min(4, zoom * Math.Pow(1.12, e.Delta / 120.0)));
+            double nextZoom = Math.Max(0.55, Math.Min(Math.Max(4, zoom), zoom * Math.Pow(1.12, e.Delta / 120.0)));
             if (nextZoom == zoom)
                 return;
             double ratio = nextZoom / zoom;
@@ -1302,7 +1661,7 @@ namespace SpaceSignal
             if (dragButton == MouseButtons.Left)
             {
                 azimuth = Math.IEEERemainder(azimuth + dx * 0.45, 360);
-                tilt = Math.Max(10, Math.Min(80, tilt - dy * 0.35));
+                tilt = Math.Max(0, Math.Min(90, tilt - dy * 0.35));
             }
             else
             {
@@ -1364,9 +1723,12 @@ namespace SpaceSignal
             public readonly Color Color;
             public readonly double Depth;
             public readonly bool IsTop;
-            public readonly double TopUnit;
+            public readonly bool DrawBorder;
+            public readonly double FirstUnit;
+            public readonly double SecondUnit;
 
-            public SurfaceFace(PointF a, PointF b, PointF c, PointF d, Color color, double depth, bool isTop, double topUnit = 0)
+            public SurfaceFace(PointF a, PointF b, PointF c, PointF d, Color color, double depth, bool isTop,
+                bool drawBorder, double firstUnit = 0, double secondUnit = 0)
             {
                 A = a;
                 B = b;
@@ -1375,7 +1737,9 @@ namespace SpaceSignal
                 Color = color;
                 Depth = depth;
                 IsTop = isTop;
-                TopUnit = topUnit;
+                DrawBorder = drawBorder;
+                FirstUnit = firstUnit;
+                SecondUnit = secondUnit;
             }
         }
 
@@ -1396,6 +1760,7 @@ namespace SpaceSignal
             public readonly double HalfX;
             public readonly double HalfY;
             public double GridSpacing { get { return scale; } }
+            public bool ShowsVoltageAxis { get { return cosTilt != 0; } }
             public double FloorHalfX { get { return HalfX + 0.9; } }
             public double FloorHalfY { get { return HalfY + 0.9; } }
             public double FrontX { get { return sinAz >= 0 ? HalfX : -HalfX; } }
@@ -1408,10 +1773,10 @@ namespace SpaceSignal
             {
                 double az = azimuth * Math.PI / 180;
                 double slope = tilt * Math.PI / 180;
-                sinAz = Math.Sin(az);
-                cosAz = Math.Cos(az);
+                sinAz = Math.Abs(azimuth) == 180 ? 0 : Math.Sin(az);
+                cosAz = Math.Abs(azimuth) == 90 ? 0 : Math.Cos(az);
                 sinTilt = Math.Sin(slope);
-                cosTilt = Math.Cos(slope);
+                cosTilt = tilt == 90 ? 0 : Math.Cos(slope);
                 HalfX = recording.Columns / 2.0;
                 HalfY = recording.Rows / 2.0;
                 this.voltage = voltage;
@@ -1440,20 +1805,34 @@ namespace SpaceSignal
 
             public Rectangle MeshBounds(Rectangle clip)
             {
-                // Sample positions are centered in their cells. Include the full voltage range,
-                // with room for antialiasing and the selected-point outline.
+                // Include the baseline supports at the outside edges of the measurement cells.
                 const int margin = 10;
-                double halfSampleX = HalfX - 0.5;
-                double halfSampleY = HalfY - 0.5;
-                double radiusX = Math.Abs(halfSampleX * cosAz) + Math.Abs(halfSampleY * sinAz);
-                double radiusY = (Math.Abs(halfSampleX * sinAz) + Math.Abs(halfSampleY * cosAz)) * Math.Abs(sinTilt)
-                    + height * 0.5 * Math.Abs(cosTilt);
+                double radiusX, radiusY;
+                ProjectedRadii(out radiusX, out radiusY);
                 Rectangle bounds = Rectangle.FromLTRB(
                     (int)Math.Floor(centerX - radiusX * scale) - margin,
                     (int)Math.Floor(centerY - radiusY * scale) - margin,
                     (int)Math.Ceiling(centerX + radiusX * scale) + margin,
                     (int)Math.Ceiling(centerY + radiusY * scale) + margin);
                 return Rectangle.Intersect(bounds, clip);
+            }
+
+            public double FitZoom(Size target, out double fittedHeight)
+            {
+                double radiusX, radiusY;
+                ProjectedRadii(out radiusX, out radiusY);
+                // Use the full display scale so playback can reach either voltage bound.
+                double projectedHeight = 2 * radiusY * scale;
+                double zoom = Math.Min(target.Width / (2 * radiusX * scale), target.Height / projectedHeight);
+                fittedHeight = projectedHeight * zoom;
+                return zoom;
+            }
+
+            private void ProjectedRadii(out double radiusX, out double radiusY)
+            {
+                radiusX = Math.Abs(HalfX * cosAz) + Math.Abs(HalfY * sinAz);
+                radiusY = (Math.Abs(HalfX * sinAz) + Math.Abs(HalfY * cosAz)) * Math.Abs(sinTilt)
+                    + height * 0.5 * Math.Abs(cosTilt);
             }
 
             public double Unit(double v) { return voltage.Unit(v); }

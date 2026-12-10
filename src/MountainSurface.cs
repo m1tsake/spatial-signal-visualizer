@@ -1,6 +1,6 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
-using System.Drawing.Drawing2D;
 
 namespace SpaceSignal
 {
@@ -11,41 +11,92 @@ namespace SpaceSignal
         private const int PlaybackSubdivisionBudget = 3000;
         private const double CoarsePlaybackGridSpacing = 10;
         private readonly Recording recording;
+        private readonly SurfaceGrid grid;
         private readonly int columns;
         private readonly int rows;
         private readonly int[] channels;
+        private readonly Cell[] cells;
         private readonly double[] values;
         private readonly double[] slopesX;
         private readonly double[] slopesY;
         private readonly MountainRasterizer rasterizer = new MountainRasterizer();
-        private readonly MountainRasterizer.Vertex[] vertices =
+        private readonly MountainRasterizer.Vertex[] rasterVertices =
             new MountainRasterizer.Vertex[(MaximumSubdivisions + 1) * (MaximumSubdivisions + 1)];
+        private GpuSurfaceRenderer.HeightVertex[] gpuVertices;
         private CubicWeights[] weights;
-        private PointF[] profile;
-        private double[] profileValues;
 
-        public MountainSurface(Recording recording)
+        public MountainSurface(Recording recording, SurfaceGrid grid)
         {
             this.recording = recording;
-            columns = recording.Columns;
-            rows = recording.Rows;
-            channels = new int[rows * columns];
+            this.grid = grid;
+            columns = grid.Columns;
+            rows = grid.Rows;
+            channels = grid.Channels;
             values = new double[channels.Length];
             slopesX = new double[channels.Length];
             slopesY = new double[channels.Length];
-            for (int row = 0; row < rows; row++)
+            var activeCells = new List<Cell>();
+            for (int row = 0; row < rows - 1; row++)
             {
-                for (int column = 0; column < columns; column++)
-                    channels[row * columns + column] = recording.ChannelAt(column, row);
+                for (int column = 0; column < columns - 1; column++)
+                {
+                    int a = row * columns + column;
+                    int b = a + 1;
+                    int c = a + columns;
+                    int d = c + 1;
+                    if (channels[a] < 0 && channels[b] < 0 && channels[c] < 0 && channels[d] < 0)
+                        continue;
+
+                    int missing = (channels[a] == SurfaceGrid.Missing ? 1 : 0) +
+                        (channels[b] == SurfaceGrid.Missing ? 1 : 0) +
+                        (channels[c] == SurfaceGrid.Missing ? 1 : 0) +
+                        (channels[d] == SurfaceGrid.Missing ? 1 : 0);
+                    if (missing <= 1)
+                        activeCells.Add(new Cell(column, row, missing != 0));
+                }
             }
+            cells = activeCells.ToArray();
         }
 
         public void Draw(Graphics graphics, SamplePosition position, ColorPreset palette,
-            SurfaceView.Projection camera, Rectangle bounds, bool showContours, bool playbackPerformance)
+            SurfaceView.Projection camera, Rectangle bounds, SurfaceDisplayOptions options)
         {
+            if (cells.Length == 0)
+                return;
+
+            int subdivisions = PrepareFrame(position, camera, options);
+            rasterizer.Begin(bounds, palette, options.ShowContours, options.PlaybackPerformance);
+            SubmitSurface(camera, subdivisions, rasterVertices, new RasterTarget(rasterizer));
+            rasterizer.Draw(graphics);
+        }
+
+        public bool QueueGpu(GpuSurfaceRenderer gpu, SamplePosition position, ColorPreset palette,
+            SurfaceView.Projection camera, Rectangle bounds, SurfaceDisplayOptions options)
+        {
+            if (cells.Length == 0)
+                return gpu.Begin(bounds);
+
+            if (!gpu.BeginMountain(bounds, palette, options.ShowContours, options.PlaybackPerformance,
+                0.22 / Math.Max(recording.Rows, recording.Columns)))
+                return false;
+
+            int subdivisions = PrepareFrame(position, camera, options);
+            if (gpuVertices == null)
+                gpuVertices = new GpuSurfaceRenderer.HeightVertex[rasterVertices.Length];
+            SubmitSurface(camera, subdivisions, gpuVertices, new GpuTarget(gpu));
+            return true;
+        }
+
+        private int PrepareFrame(SamplePosition position, SurfaceView.Projection camera, SurfaceDisplayOptions options)
+        {
+            double baseline = camera.Unit(0);
             for (int index = 0; index < values.Length; index++)
-                values[index] = camera.Unit(recording.VoltageAt(position, channels[index]));
-            int subdivisions = SubdivisionsFor(camera, showContours, playbackPerformance);
+            {
+                int channel = channels[index];
+                values[index] = channel >= 0 ? camera.Unit(recording.VoltageAt(position, channel)) :
+                    channel == SurfaceGrid.Border ? baseline : double.NaN;
+            }
+            int subdivisions = SubdivisionsFor(camera, options.ShowContours, options.PlaybackPerformance);
             if (subdivisions > 1)
             {
                 for (int row = 0; row < rows; row++)
@@ -60,20 +111,14 @@ namespace SpaceSignal
                     weights[step] = new CubicWeights(step / (double)subdivisions);
             }
 
-            if (rows > 1 && columns > 1)
-            {
-                rasterizer.Begin(bounds, palette, showContours, playbackPerformance);
-                for (int row = 0; row < rows - 1; row++)
-                {
-                    for (int column = 0; column < columns - 1; column++)
-                        DrawCell(camera, column, row, subdivisions);
-                }
-                rasterizer.Draw(graphics);
-            }
-            else if (values.Length > 1)
-            {
-                DrawProfile(graphics, camera, palette, subdivisions, showContours);
-            }
+            return subdivisions;
+        }
+
+        private void SubmitSurface<TVertex, TTarget>(SurfaceView.Projection camera, int subdivisions,
+            TVertex[] vertices, TTarget target) where TTarget : struct, ITriangleTarget<TVertex>
+        {
+            foreach (Cell cell in cells)
+                SubmitCell(camera, cell, subdivisions, vertices, target);
         }
 
         private int SubdivisionsFor(SurfaceView.Projection camera, bool showContours, bool playbackPerformance)
@@ -84,18 +129,14 @@ namespace SpaceSignal
             int budget = playbackPerformance ? PlaybackSubdivisionBudget : SubdivisionBudget;
             double spacing = playbackPerformance ? 6 : 3;
             int detail = Math.Max(minimum, (int)Math.Min(MaximumSubdivisions, Math.Ceiling(camera.GridSpacing / spacing)));
-            int cells = (rows - 1) * (columns - 1);
-            if (cells * detail * detail <= budget || detail == minimum)
+            if (cells.Length * detail * detail <= budget || detail == minimum)
                 return detail;
 
             int varyingCells = 0;
-            for (int row = 0; row < rows - 1; row++)
+            foreach (Cell cell in cells)
             {
-                for (int column = 0; column < columns - 1; column++)
-                {
-                    if (!IsFlatCell(row * columns + column))
-                        varyingCells++;
-                }
+                if (!IsFlatCell(cell.Row * columns + cell.Column))
+                    varyingCells++;
             }
             int budgetedDetail = (int)Math.Sqrt(budget / (double)Math.Max(1, varyingCells));
             return Math.Min(detail, Math.Max(minimum, budgetedDetail));
@@ -110,16 +151,22 @@ namespace SpaceSignal
 
         private void FillSlopes(int start, int count, int stride, double[] slopes)
         {
-            if (count < 2)
-                return;
-
-            int last = start + (count - 1) * stride;
-            slopes[start] = values[start + stride] - values[start];
-            slopes[last] = values[last] - values[last - stride];
-            for (int index = start + stride; index < last; index += stride)
+            for (int axis = 0, index = start; axis < count; axis++, index += stride)
             {
-                double left = values[index] - values[index - stride];
-                double right = values[index + stride] - values[index];
+                double left = axis > 0 ? (values[index] - values[index - stride]) /
+                    SurfaceGrid.PaddedSpacing(axis - 1, count) : double.NaN;
+                double right = axis + 1 < count ? (values[index + stride] - values[index]) /
+                    SurfaceGrid.PaddedSpacing(axis, count) : double.NaN;
+                if (double.IsNaN(left))
+                {
+                    slopes[index] = double.IsNaN(right) ? 0 : right;
+                    continue;
+                }
+                if (double.IsNaN(right))
+                {
+                    slopes[index] = left;
+                    continue;
+                }
                 // Limiting each shared slope to both secants also bounds the bicubic cell's control points.
                 if (left > 0 && right > 0)
                     slopes[index] = Math.Min(left, right);
@@ -130,24 +177,43 @@ namespace SpaceSignal
             }
         }
 
-        private void DrawCell(SurfaceView.Projection camera, int column, int row, int subdivisions)
+        private void SubmitCell<TVertex, TTarget>(SurfaceView.Projection camera, Cell cell, int subdivisions,
+            TVertex[] vertices, TTarget target) where TTarget : struct, ITriangleTarget<TVertex>
         {
-            int a = row * columns + column;
+            int a = cell.Row * columns + cell.Column;
             int b = a + 1;
             int c = a + columns;
             int d = c + 1;
-            double left = column + 0.5 - camera.HalfX;
-            double top = row + 0.5 - camera.HalfY;
+            if (cell.Partial)
+            {
+                int first = channels[a] != SurfaceGrid.Missing ? a : b;
+                int second = channels[a] != SurfaceGrid.Missing && channels[b] != SurfaceGrid.Missing ? b : c;
+                int third = channels[d] != SurfaceGrid.Missing ? d : c;
+                SubmitPartialCell<TVertex, TTarget>(camera, first, second, third, target);
+                return;
+            }
 
+            double left = grid.X(cell.Column);
+            double top = grid.Y(cell.Row);
+            double dx = SurfaceGrid.PaddedSpacing(cell.Column, columns);
+            double dy = SurfaceGrid.PaddedSpacing(cell.Row, rows);
             if (subdivisions == 1 || IsFlatCell(a))
             {
                 // These cells can be drawn directly from their four samples.
-                MountainRasterizer.Vertex upperLeft = Project(camera, left, top, values[a]);
-                MountainRasterizer.Vertex upperRight = Project(camera, left + 1, top, values[b]);
-                MountainRasterizer.Vertex lowerLeft = Project(camera, left, top + 1, values[c]);
-                MountainRasterizer.Vertex lowerRight = Project(camera, left + 1, top + 1, values[d]);
-                rasterizer.Fill(upperLeft, upperRight, lowerLeft);
-                rasterizer.Fill(upperRight, lowerRight, lowerLeft);
+                TVertex upperLeft = Project<TVertex, TTarget>(camera, left, top, values[a], target);
+                TVertex upperRight = Project<TVertex, TTarget>(camera, left + dx, top, values[b], target);
+                TVertex lowerLeft = Project<TVertex, TTarget>(camera, left, top + dy, values[c], target);
+                TVertex lowerRight = Project<TVertex, TTarget>(camera, left + dx, top + dy, values[d], target);
+                if (channels[b] == SurfaceGrid.Border && channels[c] == SurfaceGrid.Border)
+                {
+                    target.Triangle(upperLeft, upperRight, lowerRight);
+                    target.Triangle(upperLeft, lowerRight, lowerLeft);
+                }
+                else
+                {
+                    target.Triangle(upperLeft, upperRight, lowerLeft);
+                    target.Triangle(upperRight, lowerRight, lowerLeft);
+                }
                 return;
             }
 
@@ -155,16 +221,17 @@ namespace SpaceSignal
             for (int x = 0; x < width; x++)
             {
                 CubicWeights across = weights[x];
-                double topHeight = across.Hermite(values[a], values[b], slopesX[a], slopesX[b]);
-                double bottomHeight = across.Hermite(values[c], values[d], slopesX[c], slopesX[d]);
+                double topHeight = across.Hermite(values[a], values[b], dx * slopesX[a], dx * slopesX[b]);
+                double bottomHeight = across.Hermite(values[c], values[d], dx * slopesX[c], dx * slopesX[d]);
                 // Cross derivatives are zero; the shared cardinal slopes keep normals continuous.
-                double topSlope = across.Blend(slopesY[a], slopesY[b]);
-                double bottomSlope = across.Blend(slopesY[c], slopesY[d]);
+                double topSlope = dy * across.Blend(slopesY[a], slopesY[b]);
+                double bottomSlope = dy * across.Blend(slopesY[c], slopesY[d]);
                 for (int y = 0; y < width; y++)
                 {
                     CubicWeights down = weights[y];
                     double value = down.Hermite(topHeight, bottomHeight, topSlope, bottomSlope);
-                    vertices[y * width + x] = Project(camera, left + across.Position, top + down.Position, value);
+                    vertices[y * width + x] =
+                        Project<TVertex, TTarget>(camera, left + dx * across.Position, top + dy * down.Position, value, target);
                 }
             }
             for (int y = 0; y < subdivisions; y++)
@@ -172,62 +239,123 @@ namespace SpaceSignal
                 for (int x = 0; x < subdivisions; x++)
                 {
                     int index = y * width + x;
-                    rasterizer.Fill(vertices[index], vertices[index + 1], vertices[index + width]);
-                    rasterizer.Fill(vertices[index + 1], vertices[index + width + 1], vertices[index + width]);
+                    target.Triangle(vertices[index], vertices[index + 1], vertices[index + width]);
+                    target.Triangle(vertices[index + 1], vertices[index + width + 1], vertices[index + width]);
                 }
             }
         }
 
-        private MountainRasterizer.Vertex Project(SurfaceView.Projection camera, double x, double y, double value)
+        private void SubmitPartialCell<TVertex, TTarget>(SurfaceView.Projection camera, int a, int b, int c, TTarget target)
+            where TTarget : struct, ITriangleTarget<TVertex>
+        {
+            // Keep the holes blank and use the same edge heights as any adjoining complete cells.
+            double x = (grid.X(a % columns) + grid.X(b % columns) + grid.X(c % columns)) / 3;
+            double y = (grid.Y(a / columns) + grid.Y(b / columns) + grid.Y(c / columns)) / 3;
+            TVertex center = Project<TVertex, TTarget>(camera, x, y, (values[a] + values[b] + values[c]) / 3, target);
+            SubmitPartialEdge(camera, a, b, center, target);
+            SubmitPartialEdge(camera, b, c, center, target);
+            SubmitPartialEdge(camera, c, a, center, target);
+        }
+
+        private void SubmitPartialEdge<TVertex, TTarget>(SurfaceView.Projection camera, int a, int b, TVertex center, TTarget target)
+            where TTarget : struct, ITriangleTarget<TVertex>
+        {
+            if (a > b)
+            {
+                int swap = a;
+                a = b;
+                b = swap;
+            }
+            double x = grid.X(a % columns);
+            double y = grid.Y(a / columns);
+            double dx = grid.X(b % columns) - x;
+            double dy = grid.Y(b / columns) - y;
+            double secant = values[b] - values[a];
+            double firstSlope = dy == 0 ? dx * slopesX[a] : dx == 0 ? dy * slopesY[a] : secant;
+            double secondSlope = dy == 0 ? dx * slopesX[b] : dx == 0 ? dy * slopesY[b] : secant;
+            TVertex previous = Project<TVertex, TTarget>(camera, x, y, values[a], target);
+            for (int step = 1; step < weights.Length; step++)
+            {
+                CubicWeights curve = weights[step];
+                double value = curve.Hermite(values[a], values[b], firstSlope, secondSlope);
+                TVertex vertex = Project<TVertex, TTarget>(camera, x + curve.Position * dx, y + curve.Position * dy, value, target);
+                target.Triangle(center, previous, vertex);
+                previous = vertex;
+            }
+        }
+
+        private static TVertex Project<TVertex, TTarget>(SurfaceView.Projection camera, double x, double y, double value,
+            TTarget target) where TTarget : struct, ITriangleTarget<TVertex>
         {
             double height = camera.HeightAt(value);
-            return rasterizer.Project(camera.Point(x, y, height), camera.Depth(x, y, height), value);
-        }
-
-        private void DrawProfile(Graphics graphics, SurfaceView.Projection camera, ColorPreset palette, int subdivisions, bool showContours)
-        {
-            int count = (values.Length - 1) * subdivisions + 1;
-            if (profile == null || profile.Length != count)
-            {
-                profile = new PointF[count];
-                profileValues = new double[count];
-            }
-            bool horizontal = rows == 1;
-            double[] slopes = horizontal ? slopesX : slopesY;
-            for (int segment = 0; segment < values.Length - 1; segment++)
-            {
-                for (int step = 0; step < weights.Length; step++)
-                {
-                    CubicWeights curve = weights[step];
-                    double position = segment + curve.Position;
-                    double x = 0.5 - camera.HalfX + (horizontal ? position : 0);
-                    double y = 0.5 - camera.HalfY + (horizontal ? 0 : position);
-                    double value = curve.Hermite(values[segment], values[segment + 1], slopes[segment], slopes[segment + 1]);
-                    int index = segment * subdivisions + step;
-                    profile[index] = camera.Point(x, y, camera.HeightAt(value));
-                    profileValues[index] = value;
-                }
-            }
-
-            using (var outline = new Pen(Color.FromArgb(135, Theme.SceneText), 3.2f) { LineJoin = LineJoin.Round })
-            using (var stroke = new Pen(Theme.SceneText, 2f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
-            using (var contour = showContours ? new Pen(Theme.SceneText, 1.4f) : null)
-            {
-                graphics.DrawLines(outline, profile);
-                for (int index = 1; index < profile.Length; index++)
-                {
-                    stroke.Color = palette.At((profileValues[index - 1] + profileValues[index]) * 0.5);
-                    graphics.DrawLine(stroke, profile[index - 1], profile[index]);
-                }
-                if (contour != null)
-                    for (int index = 1; index < profile.Length; index++)
-                        ContourLines.Profile(graphics, contour, profile[index - 1], profile[index], profileValues[index - 1], profileValues[index]);
-            }
+            bool border = Math.Abs(x) == camera.HalfX || Math.Abs(y) == camera.HalfY;
+            return target.Project(camera.Point(x, y, height), camera.Depth(x, y, height), value, border);
         }
 
         public void Dispose()
         {
             rasterizer.Dispose();
+        }
+
+        private struct Cell
+        {
+            public readonly int Column;
+            public readonly int Row;
+            public readonly bool Partial;
+
+            public Cell(int column, int row, bool partial)
+            {
+                Column = column;
+                Row = row;
+                Partial = partial;
+            }
+        }
+
+        private interface ITriangleTarget<TVertex>
+        {
+            TVertex Project(PointF point, double depth, double value, bool border);
+            void Triangle(TVertex a, TVertex b, TVertex c);
+        }
+
+        private struct RasterTarget : ITriangleTarget<MountainRasterizer.Vertex>
+        {
+            private readonly MountainRasterizer rasterizer;
+
+            public RasterTarget(MountainRasterizer rasterizer)
+            {
+                this.rasterizer = rasterizer;
+            }
+
+            public MountainRasterizer.Vertex Project(PointF point, double depth, double value, bool border)
+            {
+                return rasterizer.Project(point, depth, value, border);
+            }
+
+            public void Triangle(MountainRasterizer.Vertex a, MountainRasterizer.Vertex b, MountainRasterizer.Vertex c)
+            {
+                rasterizer.Fill(a, b, c, side: false);
+            }
+        }
+
+        private struct GpuTarget : ITriangleTarget<GpuSurfaceRenderer.HeightVertex>
+        {
+            private readonly GpuSurfaceRenderer gpu;
+
+            public GpuTarget(GpuSurfaceRenderer gpu)
+            {
+                this.gpu = gpu;
+            }
+
+            public GpuSurfaceRenderer.HeightVertex Project(PointF point, double depth, double value, bool border)
+            {
+                return new GpuSurfaceRenderer.HeightVertex(point, depth, value, border);
+            }
+
+            public void Triangle(GpuSurfaceRenderer.HeightVertex a, GpuSurfaceRenderer.HeightVertex b,
+                GpuSurfaceRenderer.HeightVertex c)
+            {
+                gpu.AddMountainTriangle(a, b, c, side: false);
+            }
         }
 
         private struct CubicWeights

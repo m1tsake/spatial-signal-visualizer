@@ -9,7 +9,7 @@ if (-not (Test-Path -LiteralPath $compiler)) {
 
 $root = Split-Path -Parent $PSScriptRoot
 $examples = Join-Path $root 'examples'
-$singleExample = Get-Item -LiteralPath (Join-Path $examples '电压输出.txt')
+$singleExample = Get-Item -LiteralPath (Join-Path $examples 'dummy数据\12_1x1_0p5hz.txt')
 $gridExample = Get-Item -LiteralPath (Join-Path $examples '多通道演示.txt')
 $notice = Get-Item -LiteralPath (Join-Path $root '第三方色图许可.txt')
 $icon = Join-Path $PSScriptRoot 'app.ico'
@@ -23,6 +23,7 @@ $compilerArgs = @(
     '/target:winexe'
     '/platform:anycpu'
     '/optimize+'
+    '/unsafe+'
     '/codepage:65001'
     '/reference:System.Drawing.dll'
     '/reference:System.Windows.Forms.dll'

@@ -10,13 +10,20 @@ namespace SpaceSignal
     internal sealed class WaveformView : SignalCanvas
     {
         private const int ChartTop = 36;
+        private const int MinimumMarkerSpacing = 8;
+        internal static readonly Color RawZeroInk = Theme.Hex(0x506981);
+        internal static readonly Color BaselineInk = Theme.Hex(0x744CA0);
         private Bitmap backdrop;
         private Rectangle graph;
+        private VoltageScale waveformScale;
         private bool scrubbing;
+        private bool continuousScrub;
+        private Rectangle scrubClickBounds;
         private bool rangeArmed;
         private bool rangeDragging;
         private Point rangeStart;
         private Point rangeEnd;
+        private double rangeReferenceVoltage;
 
         public event Action ScrubStarted;
         public event Action ScrubEnded;
@@ -25,14 +32,70 @@ namespace SpaceSignal
         public event Action<double, double> RangeSelected;
 
         public bool RangeSelectionArmed { get { return rangeArmed || rangeDragging; } }
+        public bool SnapClicksToSamples { get; set; }
+        public bool ShowRawZero { get; private set; }
+        public bool ShowBaselineSignal { get; private set; }
+        public bool UseBaselineOrigin { get; private set; }
 
         public WaveformView()
         {
+            ShowRawZero = true;
+            ShowBaselineSignal = true;
+            UseBaselineOrigin = true;
             AccessibleName = "电压波形和回放位置";
-            AccessibleDescription = "点击或拖动波形定位。按住 Shift 拖框选择量程，按 Esc 取消。回放热键可以在设置中修改。";
+            AccessibleDescription = "点击或拖动波形定位。开启平滑过渡后，单击定位到最近的原始样点。按住 Shift 拖框选择量程，按 Esc 取消。";
             AccessibleRole = AccessibleRole.Graphic;
             SetStyle(ControlStyles.Selectable, true);
             TabStop = true;
+        }
+
+        public void SetBaselineDisplay(bool showRawZero, bool showBaseline, bool useBaselineOrigin)
+        {
+            if (ShowRawZero == showRawZero && ShowBaselineSignal == showBaseline &&
+                UseBaselineOrigin == useBaselineOrigin)
+                return;
+            SetRangeSelection(false);
+            ShowRawZero = showRawZero;
+            ShowBaselineSignal = showBaseline;
+            UseBaselineOrigin = useBaselineOrigin;
+            UpdateWaveformScale();
+            ClearBackdrop();
+            Invalidate();
+        }
+
+        public int PeakFrame(Recording recording, int channel)
+        {
+            return UsesRawOrigin(recording) ? recording.RawPeakFrameFor(channel) : recording.PeakFrameFor(channel);
+        }
+
+        public double VoltageAt(Recording recording, int frame, int channel)
+        {
+            return UsesRawOrigin(recording) ? recording.RawVoltageAt(frame, channel) : recording.VoltageAt(frame, channel);
+        }
+
+        private bool UsesRawOrigin(Recording recording)
+        {
+            return recording.HasBaseline && !UseBaselineOrigin;
+        }
+
+        private void UpdateWaveformScale()
+        {
+            if (Recording == null)
+                return;
+            waveformScale = Recording.Scale;
+            if (!Recording.HasBaseline)
+                return;
+
+            if (UseBaselineOrigin && ShowRawZero)
+                waveformScale = new VoltageScale(Math.Min(waveformScale.Minimum, -Recording.BaselineMaximum),
+                    Math.Max(waveformScale.Maximum, -Recording.BaselineMinimum));
+            else if (!UseBaselineOrigin)
+            {
+                waveformScale = Recording.RawScale;
+                if (ShowBaselineSignal)
+                    waveformScale = new VoltageScale(Math.Min(waveformScale.Minimum, Recording.BaselineMinimum),
+                        Math.Max(waveformScale.Maximum, Recording.BaselineMaximum));
+            }
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -45,7 +108,8 @@ namespace SpaceSignal
                 return;
 
             int readoutX = Recording.Channels.Length > 1 || Recording.IsCustom ? 241 : 96;
-            double voltage = Recording.VoltageAt(Position, SelectedChannel);
+            double voltage = UsesRawOrigin(Recording) ? Recording.RawVoltageAt(Position, SelectedChannel) :
+                Recording.VoltageAt(Position, SelectedChannel);
             string readout = SignalFormat.Voltage(voltage) + " V";
             Theme.Label(g, readout, Theme.NumberSmall, Theme.Accent, new Rectangle(readoutX, 6, 121, 32));
 
@@ -55,7 +119,7 @@ namespace SpaceSignal
             DrawManualRange(g);
 
             var point = new PointF((float)XAtOffset(Recording.OffsetAt(Position)), YAtVoltage(voltage));
-            bool atPeak = Position.Fraction == 0 && Position.Frame == Recording.PeakFrameFor(SelectedChannel);
+            bool atPeak = Position.Fraction == 0 && Position.Frame == PeakFrame(Recording, SelectedChannel);
             using (var cursor = new Pen(Theme.Accent, 1))
             using (var halo = new SolidBrush(Theme.Accent))
             using (var center = new SolidBrush(atPeak ? Theme.Peak : Theme.Plot))
@@ -70,34 +134,36 @@ namespace SpaceSignal
 
         private void DrawManualRange(Graphics g)
         {
-            VoltageScale source = Recording.Scale;
             VoltageScale range = DisplayScale;
-            if (range == source)
+            if (range == Recording.Scale)
                 return;
 
-            if (range.Maximum < source.Minimum || range.Minimum > source.Maximum)
+            double reference = RangeReferenceVoltage();
+            double lower = range.Minimum + reference;
+            double upper = range.Maximum + reference;
+            if (upper < waveformScale.Minimum || lower > waveformScale.Maximum)
             {
                 if (!RangeSelectionArmed)
                     DrawRangeHint(g, "设定量程位于波形纵轴范围之外");
                 return;
             }
 
-            float top = YAtVoltage(range.Maximum);
-            float bottom = YAtVoltage(range.Minimum);
+            float top = YAtVoltage(upper);
+            float bottom = YAtVoltage(lower);
             using (var fill = new SolidBrush(Color.FromArgb(24, Theme.Accent)))
             using (var line = new Pen(Theme.Accent) { DashStyle = DashStyle.Dash })
             {
                 g.FillRectangle(fill, graph.Left, top, graph.Width, bottom - top);
-                if (range.Maximum <= source.Maximum)
+                if (upper <= waveformScale.Maximum)
                     g.DrawLine(line, graph.Left, top, graph.Right, top);
-                if (range.Minimum >= source.Minimum)
+                if (lower >= waveformScale.Minimum)
                     g.DrawLine(line, graph.Left, bottom, graph.Right, bottom);
             }
         }
 
         private void DrawRangeSelection(Graphics g)
         {
-            string hint = "拖框选择电压上下界，Esc 取消";
+            string hint = UsesRawOrigin(Recording) ? "按光标处的基线换算空间量程，Esc 取消" : "拖框选择电压上下界，Esc 取消";
             if (rangeDragging)
             {
                 var draft = new Rectangle(Math.Min(rangeStart.X, rangeEnd.X), Math.Min(rangeStart.Y, rangeEnd.Y),
@@ -166,7 +232,7 @@ namespace SpaceSignal
                         double fraction = 1 - index / 2.0;
                         int y = plot.Top + plot.Height * index / 2;
                         g.DrawLine(grid, plot.Left, y, plot.Right, y);
-                        g.DrawString(SignalFormat.VoltageTick(Recording.Scale.Value(fraction), Recording.Scale),
+                        g.DrawString(SignalFormat.VoltageTick(waveformScale.Value(fraction), waveformScale),
                             Theme.Tick, ink, new Rectangle(4, y - 8, plot.Left - 13, 17), format);
                     }
                     g.DrawRectangle(edge, plot);
@@ -175,21 +241,26 @@ namespace SpaceSignal
                 }
 
                 DrawWave(g, plot, ChartTop);
+                if (Recording.HasBaseline)
+                    DrawReferenceSignals(g, plot);
             }
         }
 
         private void DrawWave(Graphics g, Rectangle plot, int offsetY)
         {
-            PointF[] points = Envelope(offsetY);
-            PointF peak = PointAt(Recording.PeakFrameFor(SelectedChannel));
-            peak.Y -= offsetY;
+            Func<int, double> voltageAt = frame => VoltageAt(Recording, frame, SelectedChannel);
+            PointF[] points = SelectedChannel >= Recording.InputChannelCount ?
+                HorizontalTrace(plot, showAcrossPlot: Recording.Count > 1) :
+                Envelope(voltageAt, offsetY);
+            int peakFrame = PeakFrame(Recording, SelectedChannel);
+            PointF peak = PointAt(peakFrame, voltageAt(peakFrame), offsetY);
             using (var stroke = new Pen(Palette.Trace, 1.55f))
             using (var mark = new SolidBrush(Theme.Peak))
             {
                 stroke.LineJoin = LineJoin.Round;
                 if (points.Length > 1)
                 {
-                    float ground = plot.Bottom - (float)(plot.Height * Recording.Scale.Unit(0));
+                    float ground = YAtVoltage(0) - offsetY;
                     using (var area = new GraphicsPath())
                     using (var shade = new LinearGradientBrush(Rectangle.Inflate(plot, 0, 1),
                         Color.FromArgb(49, Palette.Trace), Color.FromArgb(4, Palette.Trace), LinearGradientMode.Vertical))
@@ -202,19 +273,84 @@ namespace SpaceSignal
                     }
                     g.DrawLines(stroke, points);
                 }
+                DrawSampleMarkers(g, offsetY);
                 g.FillEllipse(mark, peak.X - 3.5f, peak.Y - 3.5f, 7, 7);
             }
         }
 
-        private PointF[] Envelope(int yOffset)
+        private void DrawReferenceSignals(Graphics g, Rectangle plot)
         {
-            if (SelectedChannel >= Recording.InputChannelCount)
+            int legendY = plot.Top + 1;
+            if (ShowRawZero)
             {
-                float zero = YAtVoltage(0) - yOffset;
-                return Recording.Count == 1 ? new[] { new PointF(graph.Left, zero) } :
-                    new[] { new PointF(graph.Left, zero), new PointF(graph.Right, zero) };
+                PointF[] points = UseBaselineOrigin ? Envelope(frame => -Recording.BaselineAt(frame), ChartTop) :
+                    HorizontalTrace(plot);
+                DrawReference(g, points, plot.Right + 4, legendY, "原始 0", RawZeroInk, DashStyle.Dash);
+                legendY += 15;
+            }
+            if (ShowBaselineSignal)
+            {
+                PointF[] points = UseBaselineOrigin ? HorizontalTrace(plot) :
+                    Envelope(Recording.BaselineAt, ChartTop);
+                DrawReference(g, points, plot.Right + 4, legendY, "基线", BaselineInk, DashStyle.Dot);
+            }
+        }
+
+        private static void DrawReference(Graphics g, PointF[] points, int legendX, int legendY,
+            string name, Color ink, DashStyle style)
+        {
+            using (var pen = new Pen(ink, 1.4f) { DashStyle = style })
+            using (var dot = new SolidBrush(ink))
+            {
+                if (points.Length > 1)
+                    g.DrawLines(pen, points);
+                else
+                    g.FillEllipse(dot, points[0].X - 2, points[0].Y - 2, 4, 4);
+            }
+            Theme.Label(g, name, Theme.Tick, ink, new Rectangle(legendX, legendY, 42, 15));
+        }
+
+        private PointF[] HorizontalTrace(Rectangle plot, bool showAcrossPlot = true)
+        {
+            float y = YAtVoltage(0) - ChartTop;
+            var start = new PointF(plot.Left, y);
+            return showAcrossPlot ? new[] { start, new PointF(plot.Right, y) } : new[] { start };
+        }
+
+        private void DrawSampleMarkers(Graphics g, int offsetY)
+        {
+            ChannelSamples samples = Recording.SamplesFor(SelectedChannel);
+            if (samples.Count == 0 || samples.Count - 1 > graph.Width / MinimumMarkerSpacing)
+                return;
+
+            double previousX = double.NegativeInfinity;
+            for (int index = 0; index < samples.Count; index++)
+            {
+                double x = XAtOffset(samples.OffsetAt(index));
+                if (x - previousX < MinimumMarkerSpacing)
+                    return;
+                previousX = x;
             }
 
+            using (var outline = new SolidBrush(Theme.Background))
+            using (var fill = new SolidBrush(Palette.Trace))
+            {
+                for (int index = 0; index < samples.Count; index++)
+                {
+                    double offset = samples.OffsetAt(index);
+                    double voltage = samples.VoltageAt(index);
+                    if (Recording.HasBaseline && UseBaselineOrigin)
+                        voltage = Recording.VoltageDifference(voltage, Recording.BaselineAtOffset(offset));
+                    float x = (float)XAtOffset(offset);
+                    float y = YAtVoltage(voltage) - offsetY;
+                    g.FillEllipse(outline, x - 3, y - 3, 6, 6);
+                    g.FillEllipse(fill, x - 2, y - 2, 4, 4);
+                }
+            }
+        }
+
+        private PointF[] Envelope(Func<int, double> voltageAt, int yOffset)
+        {
             var points = new List<PointF>(Math.Min(Recording.Count, graph.Width * 4));
             int begin = 0;
             while (begin < Recording.Count)
@@ -222,35 +358,37 @@ namespace SpaceSignal
                 int column = (int)XAt(begin);
                 int lowest = begin;
                 int highest = begin;
+                double low = voltageAt(begin);
+                double high = low;
                 int end = begin + 1;
                 while (end < Recording.Count && (int)XAt(end) == column)
                 {
-                    double voltage = Recording.VoltageAt(end, SelectedChannel);
-                    if (voltage < Recording.VoltageAt(lowest, SelectedChannel))
+                    double voltage = voltageAt(end);
+                    if (voltage < low)
+                    {
                         lowest = end;
-                    if (voltage > Recording.VoltageAt(highest, SelectedChannel))
+                        low = voltage;
+                    }
+                    if (voltage > high)
+                    {
                         highest = end;
+                        high = voltage;
+                    }
                     end++;
                 }
 
-                AddVertex(points, begin, yOffset);
+                points.Add(PointAt(begin, voltageAt(begin), yOffset));
                 int earlier = Math.Min(lowest, highest);
                 int later = Math.Max(lowest, highest);
                 if (earlier > begin)
-                    AddVertex(points, earlier, yOffset);
+                    points.Add(PointAt(earlier, voltageAt(earlier), yOffset));
                 if (later > earlier)
-                    AddVertex(points, later, yOffset);
+                    points.Add(PointAt(later, voltageAt(later), yOffset));
                 if (end - 1 > later)
-                    AddVertex(points, end - 1, yOffset);
+                    points.Add(PointAt(end - 1, voltageAt(end - 1), yOffset));
                 begin = end;
             }
             return points.ToArray();
-        }
-
-        private void AddVertex(List<PointF> points, int frame, int yOffset)
-        {
-            PointF point = PointAt(frame);
-            points.Add(new PointF(point.X, point.Y - yOffset));
         }
 
         private double XAt(int frame)
@@ -263,14 +401,19 @@ namespace SpaceSignal
             return graph.X + (Recording.Duration == 0 ? 0 : offset / Recording.Duration * graph.Width);
         }
 
-        private PointF PointAt(int frame)
+        private PointF PointAt(int frame, double voltage, int yOffset)
         {
-            return new PointF((float)XAt(frame), YAtVoltage(Recording.VoltageAt(frame, SelectedChannel)));
+            return new PointF((float)XAt(frame), YAtVoltage(voltage) - yOffset);
         }
 
         private float YAtVoltage(double voltage)
         {
-            return graph.Bottom - (float)(Recording.Scale.Unit(voltage) * graph.Height);
+            return graph.Bottom - (float)(waveformScale.Unit(voltage) * graph.Height);
+        }
+
+        private double RangeReferenceVoltage()
+        {
+            return rangeDragging ? rangeReferenceVoltage : UsesRawOrigin(Recording) ? Recording.BaselineAt(Position) : 0;
         }
 
         public void SetRangeSelection(bool enabled)
@@ -287,6 +430,7 @@ namespace SpaceSignal
         protected override void OnRecordingChanged()
         {
             SetRangeSelection(false);
+            UpdateWaveformScale();
             graph = Rectangle.Empty;
             ClearBackdrop();
         }
@@ -345,6 +489,7 @@ namespace SpaceSignal
                     return;
                 Focus();
                 bool wasArmed = RangeSelectionArmed;
+                rangeReferenceVoltage = RangeReferenceVoltage();
                 rangeDragging = true;
                 rangeStart = rangeEnd = e.Location;
                 Capture = true;
@@ -355,11 +500,16 @@ namespace SpaceSignal
             if (!Rectangle.Inflate(graph, 5, 8).Contains(e.Location))
                 return;
             Focus();
+            Size dragSize = SystemInformation.DragSize;
+            scrubClickBounds = new Rectangle(e.X - dragSize.Width / 2, e.Y - dragSize.Height / 2,
+                dragSize.Width, dragSize.Height);
+            continuousScrub = !SnapClicksToSamples;
             scrubbing = true;
             Capture = true;
             if (ScrubStarted != null)
                 ScrubStarted();
-            SelectTime(e.X);
+            if (continuousScrub)
+                SelectTime(e.X, snap: false);
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
@@ -377,7 +527,12 @@ namespace SpaceSignal
                 }
             }
             else if (scrubbing)
-                SelectTime(e.X);
+            {
+                if (!scrubClickBounds.Contains(e.Location))
+                    continuousScrub = true;
+                if (continuousScrub)
+                    SelectTime(e.X, snap: false);
+            }
         }
 
         protected override void OnMouseUp(MouseEventArgs e)
@@ -405,7 +560,7 @@ namespace SpaceSignal
             }
             else if (scrubbing)
             {
-                SelectTime(e.X);
+                SelectTime(e.X, snap: !continuousScrub && scrubClickBounds.Contains(e.Location));
                 Capture = false;
             }
         }
@@ -427,8 +582,8 @@ namespace SpaceSignal
         {
             int top = Math.Min(rangeStart.Y, rangeEnd.Y);
             int bottom = Math.Max(rangeStart.Y, rangeEnd.Y);
-            lower = Recording.Scale.Value((graph.Bottom - bottom) / (double)graph.Height);
-            upper = Recording.Scale.Value((graph.Bottom - top) / (double)graph.Height);
+            lower = waveformScale.Value((graph.Bottom - bottom) / (double)graph.Height) - rangeReferenceVoltage;
+            upper = waveformScale.Value((graph.Bottom - top) / (double)graph.Height) - rangeReferenceVoltage;
             return bottom - top >= 3 && lower < upper && !double.IsInfinity(lower) && !double.IsInfinity(upper);
         }
 
@@ -459,10 +614,16 @@ namespace SpaceSignal
                 Invalidate(Rectangle.Inflate(graph, 1, 1));
         }
 
-        private void SelectTime(int x)
+        private void SelectTime(int x, bool snap)
         {
-            if (TimeSelected != null)
-                TimeSelected((x - graph.Left) / (double)graph.Width * Recording.Duration);
+            if (TimeSelected == null || Recording == null || graph.Width <= 0)
+                return;
+
+            int clampedX = Math.Max(graph.Left, Math.Min(graph.Right, x));
+            double offset = (clampedX - graph.Left) / (double)graph.Width * Recording.Duration;
+            if (snap)
+                offset = Recording.SamplesFor(SelectedChannel).NearestOffset(offset);
+            TimeSelected(offset);
         }
 
         protected override bool ProcessCmdKey(ref Message message, Keys keyData)

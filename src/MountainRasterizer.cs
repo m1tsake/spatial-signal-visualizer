@@ -18,6 +18,7 @@ namespace SpaceSignal
         private const int BandsPerWorker = 4;
         private static readonly int WorkerCount = Math.Max(1, Math.Min(4, Environment.ProcessorCount - 1));
         private readonly int[] colorTable = new int[PaletteSteps + 1];
+        private readonly int[] sideColorTable = new int[PaletteSteps + 1];
         private readonly int[] contourColors = new int[ContourLines.Divisions];
         private readonly ParallelOptions parallelOptions = new ParallelOptions { MaxDegreeOfParallelism = WorkerCount };
         private readonly List<int>[] bands = new List<int>[WorkerCount * BandsPerWorker];
@@ -82,19 +83,23 @@ namespace SpaceSignal
             if (currentPalette != palette)
             {
                 for (int index = 0; index < colorTable.Length; index++)
-                    colorTable[index] = palette.At(index / (double)PaletteSteps).ToArgb();
+                {
+                    Color color = palette.At(index / (double)PaletteSteps);
+                    colorTable[index] = color.ToArgb();
+                    sideColorTable[index] = Theme.Mix(color, Color.Black, 0.25).ToArgb();
+                }
                 for (int i = 1; i < contourColors.Length; i++)
                     contourColors[i] = ContourLines.Ink(palette.At(i / (double)ContourLines.Divisions)).ToArgb();
                 currentPalette = palette;
             }
         }
 
-        public Vertex Project(PointF point, double depth, double value)
+        public Vertex Project(PointF point, double depth, double value, bool border)
         {
-            return new Vertex((point.X - bounds.X) * scaleX, (point.Y - bounds.Y) * scaleY, (float)depth, value);
+            return new Vertex((point.X - bounds.X) * scaleX, (point.Y - bounds.Y) * scaleY, (float)depth, value, border);
         }
 
-        public void Fill(Vertex a, Vertex b, Vertex c)
+        public void Fill(Vertex a, Vertex b, Vertex c, bool side)
         {
             double bx = b.X - a.X;
             double by = b.Y - a.Y;
@@ -113,7 +118,7 @@ namespace SpaceSignal
 
             if (!batchTriangles)
             {
-                FillRows(a, b, c, bx, by, cx, cy, area, left, right, top, bottom);
+                FillRows(a, b, c, bx, by, cx, cy, area, left, right, top, bottom, side);
                 return;
             }
 
@@ -122,7 +127,7 @@ namespace SpaceSignal
             else if (triangleCount == triangles.Length)
                 Array.Resize(ref triangles, triangles.Length * 2);
 
-            triangles[triangleCount++] = new Triangle(a, b, c, area, left, right, top, bottom);
+            triangles[triangleCount++] = new Triangle(a, b, c, area, left, right, top, bottom, side);
             candidatePixels += (long)(right - left + 1) * (bottom - top + 1);
             firstRow = Math.Min(firstRow, top);
             lastRow = Math.Max(lastRow, bottom);
@@ -182,12 +187,13 @@ namespace SpaceSignal
             Vertex b = triangle.B;
             Vertex c = triangle.C;
             FillRows(a, b, c, b.X - a.X, b.Y - a.Y, c.X - a.X, c.Y - a.Y, triangle.Area,
-                triangle.Left, triangle.Right, Math.Max(top, triangle.Top), Math.Min(bottom, triangle.Bottom));
+                triangle.Left, triangle.Right, Math.Max(top, triangle.Top), Math.Min(bottom, triangle.Bottom), triangle.Side);
         }
 
         private void FillRows(Vertex a, Vertex b, Vertex c, double bx, double by, double cx, double cy,
-            double area, int left, int right, int top, int bottom)
+            double area, int left, int right, int top, int bottom, bool side)
         {
+            int[] paintColors = side ? sideColorTable : colorTable;
             double uStep = cy / area;
             double vStep = -by / area;
             double uRow = -cx / area;
@@ -204,8 +210,9 @@ namespace SpaceSignal
             {
                 double low = Math.Min(a.Value, Math.Min(b.Value, c.Value));
                 double high = Math.Max(a.Value, Math.Max(b.Value, c.Value));
-                firstLevel = Math.Max(firstLevel, (int)Math.Ceiling(low * ContourLines.Divisions));
-                lastLevel = Math.Min(lastLevel, (int)Math.Floor(high * ContourLines.Divisions));
+                // A contour stroke has thickness even where a triangle only touches the baseline at one vertex.
+                double borderLevel = ContourLines.BorderLevel(a.Value, a.Border, b.Value, b.Border, c.Value, c.Border);
+                ContourLines.Levels(low, high, borderLevel, out firstLevel, out lastLevel);
                 // Convert a constant screen-space stroke width into voltage units on this triangle.
                 double dx = (uStep * valueU + vStep * valueV) * scaleX;
                 double dy = (uRow * valueU + vRow * valueV) * scaleY;
@@ -230,7 +237,7 @@ namespace SpaceSignal
 
                     double value = a.Value + u * valueU + v * valueV;
                     int color = (int)(value * PaletteSteps + 0.5);
-                    pixels[pixel] = colorTable[Math.Max(0, Math.Min(PaletteSteps, color))];
+                    pixels[pixel] = paintColors[Math.Max(0, Math.Min(PaletteSteps, color))];
                     if (contourHalfWidth > 0)
                     {
                         double level = value * ContourLines.Divisions;
@@ -309,13 +316,15 @@ namespace SpaceSignal
             public readonly float Y;
             public readonly float Depth;
             public readonly double Value;
+            public readonly bool Border;
 
-            public Vertex(float x, float y, float depth, double value)
+            public Vertex(float x, float y, float depth, double value, bool border)
             {
                 X = x;
                 Y = y;
                 Depth = depth;
                 Value = value;
+                Border = border;
             }
         }
 
@@ -329,8 +338,9 @@ namespace SpaceSignal
             public readonly int Right;
             public readonly int Top;
             public readonly int Bottom;
+            public readonly bool Side;
 
-            public Triangle(Vertex a, Vertex b, Vertex c, double area, int left, int right, int top, int bottom)
+            public Triangle(Vertex a, Vertex b, Vertex c, double area, int left, int right, int top, int bottom, bool side)
             {
                 A = a;
                 B = b;
@@ -340,6 +350,7 @@ namespace SpaceSignal
                 Right = right;
                 Top = top;
                 Bottom = bottom;
+                Side = side;
             }
         }
     }

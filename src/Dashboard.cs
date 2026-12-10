@@ -13,16 +13,19 @@ namespace SpaceSignal
         private enum FullscreenView { None, Heat, Surface }
 
         private const int HeaderHeight = 54;
-        private const int CollapsedBarHeight = 34;
         private const int BarButtonWidth = 32;
         private const int WideButtonWidth = 98;
-        private const string PaletteHelp = "切换经典配色，或编辑低值、中值和高值颜色。两张空间图使用同一色标。";
+        private const int FullscreenRevealHeight = 6;
+        private const int StandardRefreshLimit = 60;
+        private static readonly long PlaybackControlsInterval = Stopwatch.Frequency / StandardRefreshLimit;
+        private const string PaletteHelp = "切换配色，或编辑色标的低值、中值和高值颜色。";
         private const string SettingsHelp = "设置平滑过渡、短脉冲留显、刷新上限、三维显示和回放热键。";
         private readonly PlaybackClock clock;
         private readonly Action<SamplePosition> presentSurfaceFrame;
         private readonly Timer refreshTimer;
         private readonly Timer timingTimer;
         private readonly Timer finalPulseTimer;
+        private readonly Timer fullscreenHeaderTimer;
         private readonly HighRateWakeup highRateWakeup;
         private readonly RefreshCadence refreshCadence = new RefreshCadence(30);
         private readonly PlaybackTiming playbackTiming = new PlaybackTiming();
@@ -39,18 +42,37 @@ namespace SpaceSignal
         private readonly ActionButton settingsButton = new ActionButton("设置…", Glyph.None);
         private readonly ActionButton playButton = new ActionButton("播放", Glyph.Play, true);
         private readonly ActionButton restartButton = new ActionButton("从头播放", Glyph.Restart);
-        private readonly ActionButton speedButton = new ActionButton("1×", Glyph.Chevron);
+        private readonly ComboBox speedField = new ComboBox
+        {
+            AccessibleName = "播放速度（倍）",
+            DropDownStyle = ComboBoxStyle.DropDown,
+            FlatStyle = FlatStyle.Flat,
+            Font = Theme.Control,
+            BackColor = Theme.Card,
+            ForeColor = Theme.Text
+        };
         private readonly ActionButton loopButton = new ActionButton("循环关", Glyph.Loop);
         private readonly ActionButton surfaceStyleButton = new ActionButton("多面体", Glyph.Chevron);
-        private readonly ActionButton resetViewButton = new ActionButton("复位视角", Glyph.ResetView);
+        private readonly ActionButton surfaceTopButton = new ActionButton("", Glyph.ViewTop);
+        private readonly ActionButton surfaceFrontButton = new ActionButton("", Glyph.ViewFront);
+        private readonly ActionButton surfaceSideButton = new ActionButton("", Glyph.ViewSide);
+        private readonly ActionButton surfaceRotateButton = new ActionButton("", Glyph.RotateRight);
+        private readonly ActionButton surfaceFitButton = new ActionButton("", Glyph.FitView);
+        private readonly ActionButton resetViewButton = new ActionButton("", Glyph.ResetView);
+        private readonly ActionButton heatRotateButton = new ActionButton("", Glyph.RotateRight);
+        private readonly ActionButton heatFlipHorizontalButton = new ActionButton("", Glyph.FlipHorizontal);
+        private readonly ActionButton heatFlipVerticalButton = new ActionButton("", Glyph.FlipVertical);
+        private readonly ActionButton heatResetDirectionButton = new ActionButton("", Glyph.ResetView);
         private readonly ActionButton heatFullscreenButton = new ActionButton("全屏", Glyph.Expand);
-        private readonly ActionButton surfaceFullscreenButton = new ActionButton("全屏", Glyph.Expand);
+        private readonly ActionButton surfaceFullscreenButton = new ActionButton("", Glyph.Expand);
+        private readonly ActionButton[] surfaceCameraButtons;
         private readonly ActionButton topBarButton = new ActionButton("", Glyph.UpChevron);
         private readonly ActionButton bottomBarButton = new ActionButton("", Glyph.Chevron);
         private readonly ActionButton paletteButton = new ActionButton(ColorPreset.All[0].Name, Glyph.Chevron);
         private readonly ActionButton exampleButton = new ActionButton("内置样例", Glyph.Chevron);
         private readonly ActionButton peakButton = new ActionButton("", Glyph.Peak);
         private readonly ActionButton rangeButton = new ActionButton("自动量程", Glyph.Chevron);
+        private readonly ActionButton waveformBaselineButton = new ActionButton("基线", Glyph.Chevron);
         private readonly ComboBox channelSelector = new ComboBox
         {
             DropDownStyle = ComboBoxStyle.DropDownList,
@@ -62,26 +84,29 @@ namespace SpaceSignal
             MaxDropDownItems = 12,
             AccessibleName = "波形通道"
         };
-        private readonly ContextMenuStrip speeds = new ContextMenuStrip();
         private readonly ContextMenuStrip voltageRanges = new ContextMenuStrip();
+        private readonly ContextMenuStrip waveformBaselines = new ContextMenuStrip();
         private readonly ContextMenuStrip palettes = new ContextMenuStrip();
         private readonly ContextMenuStrip surfaceStyles = new ContextMenuStrip();
         private readonly ContextMenuStrip examples = new ContextMenuStrip();
-        private readonly ToolStripMenuItem customPaletteItem = new ToolStripMenuItem("使用自定义配色");
         private readonly ToolTip tips = new ToolTip();
-        private ColorPreset selectedPalette = ColorPreset.All[0];
-        private ColorPreset customPalette;
+        private readonly string[] paletteNames = new string[3];
+        private readonly ColorPreset[] customPalettes = new ColorPreset[3];
         private VisualizationSettings settings;
         private Recording automaticRecording;
         private ChannelInput[,] customInputs;
+        private ChannelInput customBaseline;
+        private string customConfigurationName;
         private VoltageScale manualScale;
         private SurfaceStyle selectedSurfaceStyle = SurfaceStyle.Faceted;
         private int activeRefreshLimit;
+        private long lastPlaybackControlsRefresh;
         private int selectedChannel;
         private SamplePosition lastSpatialPosition;
         private bool topBarCollapsed;
         private bool bottomBarCollapsed;
         private FullscreenView fullscreenView;
+        private bool fullscreenHeaderVisible;
         private Rectangle windowedBounds;
         private FormWindowState windowedState;
         private FormBorderStyle windowedBorderStyle;
@@ -90,12 +115,16 @@ namespace SpaceSignal
         private bool resumeAfterScrub;
         private bool importing;
         private bool preferencesReady;
+        private bool movingOrSizing;
+        private bool changingPresentation;
 
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
 
         public Dashboard(Recording example)
         {
+            surfaceCameraButtons = new[] { surfaceTopButton, surfaceFrontButton, surfaceSideButton,
+                surfaceRotateButton, surfaceFitButton, resetViewButton, surfaceFullscreenButton };
             clock = new PlaybackClock(example);
             presentSurfaceFrame = PresentSurfaceFrame;
             highRateWakeup = new HighRateWakeup(this, RefreshHighRatePlayback);
@@ -103,8 +132,10 @@ namespace SpaceSignal
             refreshTimer.Tick += (sender, args) => RefreshPlayback();
             timingTimer = new Timer { Interval = PlaybackTiming.ReadoutMilliseconds };
             timingTimer.Tick += (sender, args) => UpdateFrameTiming(Stopwatch.GetTimestamp());
-            finalPulseTimer = new Timer { Interval = PulsePlayback.HoldMilliseconds };
-            finalPulseTimer.Tick += (sender, args) => UpdateViews();
+            finalPulseTimer = new Timer { Interval = 1000 / StandardRefreshLimit };
+            finalPulseTimer.Tick += (sender, args) => RefreshFinalPulse();
+            fullscreenHeaderTimer = new Timer { Interval = 30 };
+            fullscreenHeaderTimer.Tick += (sender, args) => UpdateFullscreenHeader();
 
             SuspendLayout();
             Text = "空间信号可视化";
@@ -119,7 +150,6 @@ namespace SpaceSignal
             DoubleBuffered = true;
             ResizeRedraw = true;
 
-            speedButton.AccessibleName = "播放速度";
             peakButton.AccessibleName = "定位峰值";
             paletteButton.TabIndex = 0;
             exampleButton.TabIndex = 1;
@@ -134,21 +164,27 @@ namespace SpaceSignal
             bottomBarButton.TabIndex = 10;
             playButton.TabIndex = 0;
             restartButton.TabIndex = 1;
-            speedButton.TabIndex = 2;
+            speedField.TabIndex = 2;
             loopButton.TabIndex = 3;
             surfaceStyleButton.TabIndex = 0;
-            resetViewButton.TabIndex = 1;
-            heatFullscreenButton.TabIndex = 0;
-            surfaceFullscreenButton.TabIndex = 2;
+            for (int index = 0; index < surfaceCameraButtons.Length; index++)
+                surfaceCameraButtons[index].TabIndex = index + 1;
+            heatRotateButton.TabIndex = 0;
+            heatFlipHorizontalButton.TabIndex = 1;
+            heatFlipVerticalButton.TabIndex = 2;
+            heatResetDirectionButton.TabIndex = 3;
+            heatFullscreenButton.TabIndex = 4;
             channelSelector.TabIndex = 0;
-            rangeButton.TabIndex = 1;
-            peakButton.TabIndex = 2;
+            waveformBaselineButton.TabIndex = 1;
+            rangeButton.TabIndex = 2;
+            peakButton.TabIndex = 3;
 
-            heat.Controls.AddRange(new Control[] { heatFullscreenButton, heatFrameRate });
-            surface.Controls.AddRange(new Control[] { surfaceStyleButton, resetViewButton, surfaceFullscreenButton,
-                surfaceFrameRate });
-            waveform.Controls.AddRange(new Control[] { channelSelector, rangeButton, peakButton });
-            transport.Controls.AddRange(new Control[] { playButton, restartButton, speedButton, loopButton });
+            heat.Controls.AddRange(new Control[] { heatRotateButton, heatFlipHorizontalButton, heatFlipVerticalButton,
+                heatResetDirectionButton, heatFullscreenButton, heatFrameRate });
+            surface.Controls.AddRange(new Control[] { surfaceStyleButton, surfaceFrameRate });
+            surface.Controls.AddRange(surfaceCameraButtons);
+            waveform.Controls.AddRange(new Control[] { channelSelector, waveformBaselineButton, rangeButton, peakButton });
+            transport.Controls.AddRange(new Control[] { playButton, restartButton, speedField, loopButton });
             Controls.AddRange(new Control[] { topBarButton, bottomBarButton, settingsButton, openButton,
                 customButton, exampleButton, paletteButton, transport, waveform, surface, metadata, heat });
 
@@ -167,7 +203,12 @@ namespace SpaceSignal
                 SetLoop(!clock.Loop);
                 SavePreferences();
             };
-            resetViewButton.Click += (sender, args) => surface.ResetView();
+            BindSurfaceCamera(surfaceTopButton, "顶部俯视", () => surface.SetViewAngles(0, 90));
+            BindSurfaceCamera(surfaceFrontButton, "正面主视", () => surface.SetViewAngles(0, 0));
+            BindSurfaceCamera(surfaceSideButton, "右侧视图", () => surface.SetViewAngles(90, 0));
+            BindSurfaceCamera(surfaceRotateButton, "绕 V 轴顺时针旋转 90°", surface.RotateClockwise);
+            BindSurfaceCamera(surfaceFitButton, "居中放大至绘图区约 90%", () => surface.FitView(surfaceFrameRate.Top));
+            BindSurfaceCamera(resetViewButton, "复位视角", surface.ResetView);
             heatFullscreenButton.Click += (sender, args) => ToggleFullscreen(FullscreenView.Heat);
             surfaceFullscreenButton.Click += (sender, args) => ToggleFullscreen(FullscreenView.Surface);
             topBarButton.Click += (sender, args) => SetBarCollapsed(top: true, collapsed: !topBarCollapsed);
@@ -175,7 +216,7 @@ namespace SpaceSignal
             peakButton.Click += (sender, args) =>
             {
                 clock.Pause();
-                clock.SeekFrame(clock.Recording.PeakFrameFor(selectedChannel));
+                clock.SeekFrame(waveform.PeakFrame(clock.Recording, selectedChannel));
                 UpdateViews();
             };
 
@@ -215,18 +256,22 @@ namespace SpaceSignal
             selectedSurfaceStyle = preferred.Style;
             topBarCollapsed = preferred.TopBarCollapsed;
             bottomBarCollapsed = preferred.BottomBarCollapsed;
-            ConfigureSpeedMenu();
+            ConfigureSpeedField();
             ConfigureRangeMenu();
-            ConfigurePaletteMenu(preferred.Palette);
+            ConfigureWaveformBaselineMenu();
+            ConfigurePaletteMenu(preferred);
+            BindHeatDirection(heatRotateButton, "顺时针旋转 90°", direction => direction.Rotate(1));
+            BindHeatDirection(heatFlipHorizontalButton, "水平翻转", direction => direction.FlipHorizontal());
+            BindHeatDirection(heatFlipVerticalButton, "纵向翻转", direction => direction.FlipVertical());
+            BindHeatDirection(heatResetDirectionButton, "重置方向", direction => default(HeatOrientation));
+            ApplyHeatOrientation(preferred.HeatOrientation);
             ConfigureSurfaceStyleMenu();
             ConfigureExampleMenu();
             tips.SetToolTip(openButton, "按表头坐标自动排布通道，或打开两列单通道文件。");
-            tips.SetToolTip(customButton, "设置网格行列、每格的数据文件与文件内通道。");
             tips.SetToolTip(paletteButton, PaletteHelp);
             tips.SetToolTip(peakButton, "跳到所选通道绝对值最大的采样点，保留电压的正负号。");
-            tips.SetToolTip(waveform, "点击或拖动波形定位，按住 Shift 拖框选量程。回放热键可在设置中修改。");
+            tips.SetToolTip(waveform, "点击或拖动波形定位。开启平滑过渡后，单击吸附到原始样点。按住 Shift 拖框选量程。");
             tips.SetToolTip(channelSelector, "选择要查看波形与峰值的通道。");
-            tips.SetToolTip(resetViewButton, "恢复三维图的默认角度和大小。");
             tips.SetToolTip(surfaceStyleButton, "切换三维绘制样式。");
             tips.SetToolTip(settingsButton, SettingsHelp);
             ApplySettings(VisualizationSettingsStore.Load(Application.StartupPath));
@@ -246,11 +291,33 @@ namespace SpaceSignal
                 DwmSetWindowAttribute(Handle, 19, ref dark, sizeof(int));
         }
 
+        protected override void WndProc(ref Message m)
+        {
+            bool movedOrResized = WindowRepaint.GeometryChanged(ref m);
+            base.WndProc(ref m);
+            if (movedOrResized && Visible && WindowState != FormWindowState.Minimized)
+                Invalidate(true);
+        }
+
         protected override void OnResize(EventArgs e)
         {
             base.OnResize(e);
-            if (refreshTimer != null && !Disposing && !IsDisposed)
-                UpdateRefreshSchedule();
+            UpdateRefreshSchedule();
+        }
+
+        protected override void OnResizeBegin(EventArgs e)
+        {
+            base.OnResizeBegin(e);
+            movingOrSizing = true;
+            UpdateRefreshSchedule();
+        }
+
+        protected override void OnResizeEnd(EventArgs e)
+        {
+            base.OnResizeEnd(e);
+            WindowRepaint.RefreshTree(this);
+            movingOrSizing = false;
+            UpdateRefreshSchedule();
         }
 
         protected override void OnLayout(LayoutEventArgs e)
@@ -271,9 +338,7 @@ namespace SpaceSignal
             int height = ClientSize.Height;
             int gap = 10;
             int right = margin + width;
-            int topButtonWidth = topBarCollapsed ? WideButtonWidth : BarButtonWidth;
-            topBarButton.SetBounds(right - topButtonWidth, topBarCollapsed ? 3 : 11,
-                topButtonWidth, topBarCollapsed ? 28 : BarButtonWidth);
+            topBarButton.SetBounds(right - BarButtonWidth, 11, BarButtonWidth, BarButtonWidth);
             settingsButton.SetBounds(topBarButton.Left - 84, 10, 74, 34);
             openButton.SetBounds(settingsButton.Left - 112, 10, 102, 34);
             customButton.SetBounds(openButton.Left - 121, 10, 111, 34);
@@ -284,8 +349,8 @@ namespace SpaceSignal
             int waveHeight = Math.Max(112, Math.Min(150, height / 7 + 15));
             int bottomY = height - 56;
             int waveY = bottomY - gap - waveHeight;
-            int plotY = (topBarCollapsed ? CollapsedBarHeight : metadata.Bottom) + gap;
-            int plotBottom = (bottomBarCollapsed ? height - CollapsedBarHeight : waveY) - gap;
+            int plotY = (topBarCollapsed ? HeaderHeight : metadata.Bottom) + gap;
+            int plotBottom = (bottomBarCollapsed ? bottomY : waveY) - gap;
             int plotHeight = Math.Max(0, plotBottom - plotY);
             int heatWidth = Math.Max(318, (int)((width - gap) * 0.37));
             heat.SetBounds(margin, plotY, heatWidth, plotHeight);
@@ -294,34 +359,59 @@ namespace SpaceSignal
             LayoutChartControls();
 
             waveform.SetBounds(margin, waveY, width, waveHeight);
-            channelSelector.SetBounds(94, (42 - channelSelector.PreferredHeight) / 2, 133, channelSelector.PreferredHeight);
-            Size peakText = TextRenderer.MeasureText(peakButton.Text, Theme.Control, Size.Empty, TextFormatFlags.NoPadding);
-            int peakWidth = Math.Min(315, Math.Max(195, peakText.Width + 42));
-            peakButton.SetBounds(waveform.Width - peakWidth - 12, 7, peakWidth, 28);
-            rangeButton.SetBounds(peakButton.Left - 113, 7, 105, 28);
+            LayoutWaveformControls();
 
             transport.SetBounds(margin, bottomY, width - BarButtonWidth - gap, 44);
             playButton.SetBounds(7, 6, 80, 32);
             restartButton.SetBounds(playButton.Right + 6, 6, 96, 32);
             loopButton.SetBounds(transport.Width - 88, 6, 81, 32);
-            speedButton.SetBounds(loopButton.Left - 78, 6, 72, 32);
-            if (bottomBarCollapsed)
-                bottomBarButton.SetBounds(right - WideButtonWidth, height - CollapsedBarHeight + 3,
-                    WideButtonWidth, 28);
-            else
-                bottomBarButton.SetBounds(right - BarButtonWidth, bottomY + 6, BarButtonWidth, BarButtonWidth);
+            speedField.SetBounds(loopButton.Left - 78, (transport.Height - speedField.PreferredHeight) / 2,
+                72, speedField.PreferredHeight);
+            bottomBarButton.SetBounds(right - BarButtonWidth, bottomY + 6, BarButtonWidth, BarButtonWidth);
+        }
+
+        private void LayoutWaveformControls()
+        {
+            const int baselineWidth = 68;
+            channelSelector.SetBounds(94, (42 - channelSelector.PreferredHeight) / 2, 133, channelSelector.PreferredHeight);
+            Size peakText = TextRenderer.MeasureText(peakButton.Text, Theme.Control, Size.Empty, TextFormatFlags.NoPadding);
+            int peakWidth = Math.Min(315, Math.Max(195, peakText.Width + 42));
+            if (clock.Recording.HasBaseline)
+                peakWidth = Math.Min(peakWidth, Math.Max(120, waveform.Width - 369 - baselineWidth - 8 - 113 - 12));
+            peakButton.SetBounds(waveform.Width - peakWidth - 12, 7, peakWidth, 28);
+            rangeButton.SetBounds(peakButton.Left - 113, 7, 105, 28);
+            waveformBaselineButton.SetBounds(rangeButton.Left - baselineWidth - 8, 7, baselineWidth, 28);
         }
 
         private void LayoutChartControls()
         {
-            heatFullscreenButton.SetBounds(heat.Width - 12 - WideButtonWidth, 8, WideButtonWidth, 28);
-            surfaceFullscreenButton.SetBounds(surface.Width - 12 - WideButtonWidth, 8, WideButtonWidth, 28);
-            resetViewButton.SetBounds(surfaceFullscreenButton.Left - 96, 8, 90, 28);
-            surfaceStyleButton.SetBounds(resetViewButton.Left - 118, 8, 112, 28);
-            heatFrameRate.SetBounds(14, Math.Max(0, heat.Height - 10 - FrameRateBadge.BadgeHeight),
-                FrameRateBadge.BadgeWidth, FrameRateBadge.BadgeHeight);
-            surfaceFrameRate.SetBounds(13, Math.Max(0, surface.Height - 12 - FrameRateBadge.BadgeHeight),
-                FrameRateBadge.BadgeWidth, FrameRateBadge.BadgeHeight);
+            const int directionWidth = 24;
+            const int directionStep = directionWidth + 3;
+            bool heatOnly = fullscreenView == FullscreenView.Heat;
+            bool compactFullscreenButton = !heatOnly && heat.Width < 376;
+            int heatFullscreenWidth = heatOnly ? WideButtonWidth : compactFullscreenButton ? 28 : 64;
+            heatFullscreenButton.Text = heatOnly ? "退出全屏" : compactFullscreenButton ? "" : "全屏";
+            heatFullscreenButton.SetBounds(heat.Width - 12 - heatFullscreenWidth, 8, heatFullscreenWidth, 28);
+            int directionLeft = heatFullscreenButton.Left - 6 - directionWidth - 3 * directionStep;
+            heatRotateButton.SetBounds(directionLeft, 8, directionWidth, 28);
+            heatFlipHorizontalButton.SetBounds(directionLeft + directionStep, 8, directionWidth, 28);
+            heatFlipVerticalButton.SetBounds(directionLeft + 2 * directionStep, 8, directionWidth, 28);
+            heatResetDirectionButton.SetBounds(directionLeft + 3 * directionStep, 8, directionWidth, 28);
+            heat.SetHeaderButtonInset(heat.Width - directionLeft + 6);
+            int cameraRight = surface.Width - 12;
+            for (int index = surfaceCameraButtons.Length - 1; index >= 0; index--)
+            {
+                surfaceCameraButtons[index].SetBounds(cameraRight - directionWidth, 8, directionWidth, 28);
+                cameraRight -= directionStep;
+            }
+            surfaceStyleButton.SetBounds(cameraRight - 115, 8, 112, 28);
+            int heatBadgeHeight = heatFrameRate.DisplayHeight;
+            int surfaceBadgeHeight = surfaceFrameRate.DisplayHeight;
+            heatFrameRate.SetBounds(14, Math.Max(0, heat.Height - 10 - heatBadgeHeight),
+                FrameRateBadge.BadgeWidth, heatBadgeHeight);
+            surfaceFrameRate.SetBounds(13, Math.Max(0, surface.Height - 12 - surfaceBadgeHeight),
+                FrameRateBadge.BadgeWidth, surfaceBadgeHeight);
+            heat.SetBottomInset(heatOnly ? heatBadgeHeight + 4 : 0);
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -340,20 +430,11 @@ namespace SpaceSignal
             using (var header = new SolidBrush(Theme.Card))
             using (var separator = new Pen(Theme.Line))
             {
-                int topHeight = topBarCollapsed ? CollapsedBarHeight : HeaderHeight;
-                g.FillRectangle(header, 0, 0, ClientSize.Width, topHeight);
-                g.DrawLine(separator, 0, topHeight - 1, ClientSize.Width, topHeight - 1);
-                if (bottomBarCollapsed)
-                {
-                    int bottomTop = ClientSize.Height - CollapsedBarHeight;
-                    g.FillRectangle(header, 0, bottomTop, ClientSize.Width, CollapsedBarHeight);
-                    g.DrawLine(separator, 0, bottomTop, ClientSize.Width, bottomTop);
-                }
-                if (!topBarCollapsed && captionWidth >= 93)
+                g.FillRectangle(header, 0, 0, ClientSize.Width, HeaderHeight);
+                g.DrawLine(separator, 0, HeaderHeight - 1, ClientSize.Width, HeaderHeight - 1);
+                if (captionWidth >= 93)
                     g.DrawLine(separator, left + 185, 18, left + 185, 36);
             }
-            if (topBarCollapsed)
-                return;
 
             Theme.Box(g, new Rectangle(left, 13, 28, 28), 4, Theme.Selected, Theme.Hex(0xD8BFB1));
             using (var bright = new SolidBrush(Theme.Accent))
@@ -380,6 +461,25 @@ namespace SpaceSignal
         {
             if (channelSelector.DroppedDown)
                 return base.ProcessCmdKey(ref msg, keyData);
+            if (speedField.ContainsFocus)
+            {
+                if (speedField.DroppedDown)
+                    return base.ProcessCmdKey(ref msg, keyData);
+                if (keyData == Keys.Enter || keyData == Keys.Escape)
+                {
+                    if (keyData == Keys.Escape)
+                    {
+                        speedField.Text = FormatSpeed(clock.Speed);
+                        playButton.Focus();
+                    }
+                    else if (CommitSpeed(speedField.Text))
+                        playButton.Focus();
+                    else
+                        speedField.SelectAll();
+                    return true;
+                }
+                return base.ProcessCmdKey(ref msg, keyData);
+            }
             if (keyData == Keys.Escape && waveform.RangeSelectionArmed)
             {
                 waveform.SetRangeSelection(false);
@@ -457,33 +557,49 @@ namespace SpaceSignal
             UpdateViews();
         }
 
-        private void ConfigureSpeedMenu()
+        private void ConfigureSpeedField()
         {
-            StyleMenu(speeds);
             foreach (double rate in DashboardPreferences.Speeds)
+                speedField.Items.Add(FormatSpeed(rate));
+            speedField.SelectionChangeCommitted += (sender, args) => CommitSpeed((string)speedField.SelectedItem);
+            speedField.Leave += (sender, args) => CommitSpeed(speedField.Text);
+            tips.SetToolTip(speedField, "输入播放倍速后按 Enter，或从下拉列表选择常用速度。");
+        }
+
+        private bool CommitSpeed(string text)
+        {
+            if (Disposing || IsDisposed)
+                return false;
+            double value;
+            if (!DashboardPreferences.TryReadSpeed(text, CultureInfo.CurrentCulture, out value) &&
+                !DashboardPreferences.TryReadSpeed(text, CultureInfo.InvariantCulture, out value))
             {
-                string label = rate.ToString("0.##", CultureInfo.InvariantCulture) + "×";
-                var item = new ToolStripMenuItem(label) { Tag = rate, ForeColor = Theme.Text };
-                item.Click += (sender, args) =>
-                {
-                    SetSpeed((double)item.Tag);
-                    SavePreferences();
-                    UpdateViews();
-                };
-                speeds.Items.Add(item);
+                speedField.Text = FormatSpeed(clock.Speed);
+                if (speedField.Visible)
+                    tips.Show("请输入大于 0 的播放倍速。", speedField, 2400);
+                return false;
             }
-            speedButton.Click += (sender, args) =>
+            if (value == clock.Speed)
             {
-                foreach (ToolStripMenuItem item in speeds.Items)
-                    item.Checked = (double)item.Tag == clock.Speed;
-                speeds.Show(speedButton, new Point(0, -4), ToolStripDropDownDirection.AboveRight);
-            };
+                speedField.Text = FormatSpeed(value);
+                return true;
+            }
+
+            SetSpeed(value);
+            SavePreferences();
+            UpdateViews();
+            return true;
         }
 
         private void SetSpeed(double value)
         {
             clock.SetSpeed(value);
-            speedButton.Text = value.ToString("0.##", CultureInfo.InvariantCulture) + "×";
+            speedField.Text = FormatSpeed(value);
+        }
+
+        private static string FormatSpeed(double rate)
+        {
+            return rate.ToString("R", CultureInfo.CurrentCulture);
         }
 
         private void SetLoop(bool value)
@@ -498,7 +614,9 @@ namespace SpaceSignal
             if (!preferencesReady)
                 return;
             var preferences = new DashboardPreferences {
-                Palette = selectedPalette.Name, Style = selectedSurfaceStyle,
+                Palette = PaletteFor(PaletteScope.Shared).Name, HeatPalette = paletteNames[(int)PaletteScope.Heat],
+                SurfacePalette = paletteNames[(int)PaletteScope.Surface], HeatOrientation = heat.Orientation,
+                Style = selectedSurfaceStyle,
                 Speed = clock.Speed, Loop = clock.Loop, Range = manualScale,
                 TopBarCollapsed = topBarCollapsed, BottomBarCollapsed = bottomBarCollapsed
             };
@@ -511,7 +629,7 @@ namespace SpaceSignal
             bool resume = clock.IsPlaying;
             clock.Pause();
             UpdateViews();
-            using (var dialog = new SettingsDialog(settings))
+            using (var dialog = new SettingsDialog(settings, GpuAdapters.Discover()))
             {
                 if (dialog.ShowDialog(this) == DialogResult.OK)
                 {
@@ -530,10 +648,19 @@ namespace SpaceSignal
         private void ApplySettings(VisualizationSettings value)
         {
             settings = value;
+            ApplyViewPalettes();
+            waveform.SnapClicksToSamples = settings.SmoothPlayback;
             if (!settings.PulseHold)
                 pulsePlayback.Reset();
-            surface.SetDisplayOptions(value.ShowGrid, value.ShowVertices, value.MarkMissingVertices, value.ShowContours);
-            refreshCadence.SetLimit(settings.RefreshLimit);
+            bool pulseNoticeChanged = heatFrameRate.SetPulseMode(settings.PulseHold);
+            pulseNoticeChanged |= surfaceFrameRate.SetPulseMode(settings.PulseHold);
+            if (pulseNoticeChanged)
+                PerformLayout();
+            heat.SetSkipEmptyChannels(value.SkipEmptyChannels);
+            surface.SetDisplayOptions(value.ShowGrid, value.ShowVertices, value.MarkMissingVertices, value.ShowContours,
+                value.SkipEmptyChannels);
+            surface.SetPlaybackQuality(value.ReducePlaybackQuality, value.PlaybackQualityThreshold);
+            surface.SetGpuOptions(value.GpuEnabled, value.GpuAdapterId);
             surface.SetInteractionRefreshLimit(settings.RefreshLimit);
             UpdateRefreshSchedule();
         }
@@ -574,6 +701,54 @@ namespace SpaceSignal
             }
         }
 
+        private void ConfigureWaveformBaselineMenu()
+        {
+            StyleMenu(waveformBaselines);
+            waveformBaselines.ShowImageMargin = false;
+            waveformBaselines.ShowCheckMargin = true;
+            var rawZero = new ToolStripMenuItem("显示原始 0 V") { ForeColor = WaveformView.RawZeroInk };
+            var baseline = new ToolStripMenuItem("显示基线信号") { ForeColor = WaveformView.BaselineInk };
+            var rawOrigin = new ToolStripMenuItem("纵轴零点用原始 0 V") { ForeColor = Theme.Text };
+            var baselineOrigin = new ToolStripMenuItem("纵轴零点用基线信号") { ForeColor = Theme.Text };
+            rawZero.Click += (sender, args) =>
+                SetWaveformBaseline(!waveform.ShowRawZero, waveform.ShowBaselineSignal, waveform.UseBaselineOrigin);
+            baseline.Click += (sender, args) =>
+                SetWaveformBaseline(waveform.ShowRawZero, !waveform.ShowBaselineSignal, waveform.UseBaselineOrigin);
+            rawOrigin.Click += (sender, args) =>
+                SetWaveformBaseline(waveform.ShowRawZero, waveform.ShowBaselineSignal, false);
+            baselineOrigin.Click += (sender, args) =>
+                SetWaveformBaseline(waveform.ShowRawZero, waveform.ShowBaselineSignal, true);
+            waveformBaselines.Items.AddRange(new ToolStripItem[]
+                { rawZero, baseline, new ToolStripSeparator(), rawOrigin, baselineOrigin });
+            waveformBaselines.Opening += (sender, args) =>
+            {
+                rawZero.Checked = waveform.ShowRawZero;
+                baseline.Checked = waveform.ShowBaselineSignal;
+                rawOrigin.Checked = !waveform.UseBaselineOrigin;
+                baselineOrigin.Checked = waveform.UseBaselineOrigin;
+            };
+            waveformBaselineButton.Click += (sender, args) =>
+                waveformBaselines.Show(waveformBaselineButton, new Point(0, -4), ToolStripDropDownDirection.AboveRight);
+            UpdateWaveformBaselineButton();
+        }
+
+        private void SetWaveformBaseline(bool showRawZero, bool showBaseline, bool useBaselineOrigin)
+        {
+            waveform.SetBaselineDisplay(showRawZero, showBaseline, useBaselineOrigin);
+            UpdateWaveformBaselineButton();
+            UpdatePeakButton();
+        }
+
+        private void UpdateWaveformBaselineButton()
+        {
+            waveformBaselineButton.Visible = clock.Recording.HasBaseline;
+            string origin = waveform.UseBaselineOrigin ? "基线信号" : "原始 0 V";
+            waveformBaselineButton.AccessibleName = "波形基线选项，当前纵轴零点为" + origin;
+            waveformBaselineButton.AccessibleDescription = clock.Recording.BaselineName;
+            tips.SetToolTip(waveformBaselineButton, "当前纵轴零点为" + origin + "。" + Environment.NewLine +
+                (clock.Recording.BaselineName ?? ""));
+        }
+
         private void SetSignalRange(VoltageScale scale)
         {
             bool changed = manualScale != scale;
@@ -604,73 +779,130 @@ namespace SpaceSignal
                 scale.Maximum.ToString("R", CultureInfo.InvariantCulture) + " V";
         }
 
-        private void ConfigurePaletteMenu(string preferredName)
+        private void ConfigurePaletteMenu(DashboardPreferences preferred)
         {
             StyleMenu(palettes);
             palettes.ShowCheckMargin = true;
-            var edit = new ToolStripMenuItem("编辑自定义配色…") { ForeColor = Theme.Text };
-            edit.Click += (sender, args) => EditCustomPalette();
-            customPaletteItem.ForeColor = Theme.Text;
-            customPaletteItem.ImageScaling = ToolStripItemImageScaling.None;
-            customPaletteItem.Click += (sender, args) =>
-            {
-                if (customPalette != null)
-                    ApplyPalette(customPalette);
-            };
-            palettes.Items.AddRange(new ToolStripItem[] { edit, customPaletteItem, new ToolStripSeparator() });
-            SetCustomPalette(CustomPaletteStore.Load(Application.StartupPath));
-            if (customPalette != null && customPalette.Name == preferredName)
-                selectedPalette = customPalette;
-            foreach (ColorPreset preset in ColorPreset.All)
-            {
-                if (preset.Name == preferredName)
-                    selectedPalette = preset;
-                var item = new ToolStripMenuItem(preset.Name, PaletteSwatch(preset))
-                {
-                    ImageScaling = ToolStripItemImageScaling.None,
-                    Tag = preset,
-                    ForeColor = Theme.Text
-                };
-                item.Click += (sender, args) => ApplyPalette(preset);
-                palettes.Items.Add(item);
-            }
-            palettes.Opening += (sender, args) =>
-            {
-                foreach (ToolStripItem item in palettes.Items)
-                {
-                    var option = item as ToolStripMenuItem;
-                    if (option != null)
-                        option.Checked = ReferenceEquals(option.Tag, selectedPalette);
-                }
-            };
+            paletteNames[(int)PaletteScope.Shared] = preferred.Palette;
+            paletteNames[(int)PaletteScope.Heat] = preferred.HeatPalette;
+            paletteNames[(int)PaletteScope.Surface] = preferred.SurfacePalette;
+            for (int index = 0; index < customPalettes.Length; index++)
+                customPalettes[index] = CustomPaletteStore.Load(Application.StartupPath, (PaletteScope)index);
+
             paletteButton.Click += (sender, args) =>
+            {
+                RebuildPaletteMenu();
                 palettes.Show(paletteButton, new Point(0, paletteButton.Height + 3));
-            ApplyPalette(selectedPalette);
+            };
         }
 
-        private void EditCustomPalette()
+        private void RebuildPaletteMenu()
         {
-            ColorPreset seed = customPalette ?? selectedPalette;
+            DisposePaletteItems(palettes.Items);
+            if (!settings.SeparatePalettes)
+            {
+                AddPaletteOptions(palettes.Items, PaletteScope.Shared);
+                return;
+            }
+
+            AddPaletteGroup("二维热力图", PaletteScope.Heat);
+            AddPaletteGroup("三维曲面图", PaletteScope.Surface);
+        }
+
+        private void AddPaletteGroup(string name, PaletteScope scope)
+        {
+            ColorPreset current = PaletteFor(scope);
+            var group = PaletteMenuItem(name + " · " + current.Name, current);
+            var menu = (ToolStripDropDownMenu)group.DropDown;
+            StyleMenu(menu);
+            menu.ShowCheckMargin = true;
+            AddPaletteOptions(group.DropDownItems, scope);
+            palettes.Items.Add(group);
+        }
+
+        private void AddPaletteOptions(ToolStripItemCollection items, PaletteScope scope)
+        {
+            ColorPreset selected = PaletteFor(scope);
+            var edit = new ToolStripMenuItem("编辑自定义配色…") { ForeColor = Theme.Text };
+            edit.Click += (sender, args) => EditCustomPalette(scope);
+            items.Add(edit);
+            ColorPreset custom = CustomPaletteFor(scope);
+            if (custom != null)
+                AddPaletteOption(items, "使用自定义配色", custom, selected, scope);
+            items.Add(new ToolStripSeparator());
+            foreach (ColorPreset preset in ColorPreset.All)
+                AddPaletteOption(items, preset.Name, preset, selected, scope);
+        }
+
+        private void AddPaletteOption(ToolStripItemCollection items, string name, ColorPreset preset, ColorPreset selected, PaletteScope scope)
+        {
+            var item = PaletteMenuItem(name, preset);
+            item.Checked = ReferenceEquals(preset, selected);
+            item.Click += (sender, args) => ApplyPalette(preset, scope);
+            items.Add(item);
+        }
+
+        private static ToolStripMenuItem PaletteMenuItem(string label, ColorPreset preset)
+        {
+            return new ToolStripMenuItem(label, PaletteSwatch(preset))
+            {
+                ImageScaling = ToolStripItemImageScaling.None,
+                ForeColor = Theme.Text
+            };
+        }
+
+        private ColorPreset PaletteFor(PaletteScope scope)
+        {
+            string name = paletteNames[(int)scope];
+            if (string.IsNullOrEmpty(name))
+                name = paletteNames[(int)PaletteScope.Shared];
+            ColorPreset custom = CustomPaletteFor(scope);
+            if (custom != null && custom.Name == name)
+                return custom;
+            foreach (ColorPreset preset in ColorPreset.All)
+            {
+                if (preset.Name == name)
+                    return preset;
+            }
+            return ColorPreset.All[0];
+        }
+
+        private ColorPreset CustomPaletteFor(PaletteScope scope)
+        {
+            return customPalettes[(int)scope] ?? customPalettes[(int)PaletteScope.Shared];
+        }
+
+        private void EditCustomPalette(PaletteScope scope)
+        {
+            ColorPreset seed = CustomPaletteFor(scope) ?? PaletteFor(scope);
             using (var dialog = new CustomPaletteDialog(seed.At(0), seed.At(0.5), seed.At(1)))
             {
+                if (scope != PaletteScope.Shared)
+                    dialog.Text = (scope == PaletteScope.Heat ? "二维热力图" : "三维曲面图") + "自定义配色";
                 if (dialog.ShowDialog(this) != DialogResult.OK)
                     return;
-                SetCustomPalette(dialog.Preset);
-                ApplyPalette(customPalette);
-                bool saved = CustomPaletteStore.Save(Application.StartupPath, customPalette);
+                customPalettes[(int)scope] = dialog.Preset;
+                bool saved = CustomPaletteStore.Save(Application.StartupPath, dialog.Preset, scope);
+                ApplyPalette(dialog.Preset, scope);
                 tips.SetToolTip(paletteButton, saved ? PaletteHelp : "自定义配色可在本次运行中使用。");
             }
         }
 
-        private void SetCustomPalette(ColorPreset preset)
+        private static void DisposePaletteItems(ToolStripItemCollection items)
         {
-            customPalette = preset;
-            Image previous = customPaletteItem.Image;
-            customPaletteItem.Image = preset == null ? null : PaletteSwatch(preset);
-            if (previous != null)
-                previous.Dispose();
-            customPaletteItem.Tag = preset;
-            customPaletteItem.Available = preset != null;
+            while (items.Count > 0)
+            {
+                ToolStripItem item = items[items.Count - 1];
+                var group = item as ToolStripDropDownItem;
+                if (group != null && group.HasDropDownItems)
+                    DisposePaletteItems(group.DropDownItems);
+                Image image = item.Image;
+                item.Image = null;
+                items.RemoveAt(items.Count - 1);
+                item.Dispose();
+                if (image != null)
+                    image.Dispose();
+            }
         }
 
         private static Bitmap PaletteSwatch(ColorPreset preset)
@@ -679,6 +911,27 @@ namespace SpaceSignal
             using (Graphics graphics = Graphics.FromImage(swatch))
                 preset.DrawGradient(graphics, new Rectangle(Point.Empty, swatch.Size));
             return swatch;
+        }
+
+        private void BindHeatDirection(ActionButton button, string name, Func<HeatOrientation, HeatOrientation> transform)
+        {
+            button.AccessibleName = "二维热力图：" + name;
+            tips.SetToolTip(button, name);
+            button.Click += (sender, args) => ApplyHeatOrientation(transform(heat.Orientation));
+        }
+
+        private void BindSurfaceCamera(ActionButton button, string name, Action change)
+        {
+            button.AccessibleName = "三维曲面图：" + name;
+            tips.SetToolTip(button, name);
+            button.Click += (sender, args) => change();
+        }
+
+        private void ApplyHeatOrientation(HeatOrientation orientation)
+        {
+            heat.SetOrientation(orientation);
+            heatResetDirectionButton.Enabled = !orientation.IsIdentity;
+            SavePreferences();
         }
 
         private void ConfigureSurfaceStyleMenu()
@@ -722,7 +975,7 @@ namespace SpaceSignal
         {
             StyleMenu(examples);
             var gridExample = new ToolStripMenuItem("4 × 4 多通道模拟样例") { ForeColor = Theme.Text };
-            var singleExample = new ToolStripMenuItem("单通道静态加载样例") { ForeColor = Theme.Text };
+            var singleExample = new ToolStripMenuItem("单通道模拟样例") { ForeColor = Theme.Text };
             gridExample.Click += (sender, args) => ApplyRecording(Recording.LoadGridExample());
             singleExample.Click += (sender, args) => ApplyRecording(Recording.LoadExample());
             examples.Items.AddRange(new ToolStripItem[] { gridExample, singleExample });
@@ -735,34 +988,45 @@ namespace SpaceSignal
             };
         }
 
-        private static void StyleMenu(ContextMenuStrip menu)
+        private static void StyleMenu(ToolStripDropDown menu)
         {
             menu.BackColor = Theme.Card;
             menu.ForeColor = Theme.Text;
             menu.Renderer = new ToolStripProfessionalRenderer(new MenuPalette());
         }
 
-        private void ApplyPalette(ColorPreset preset)
+        private void ApplyPalette(ColorPreset preset, PaletteScope scope)
         {
-            selectedPalette = preset;
-            paletteButton.Text = preset.Name;
-            paletteButton.Preview = preset;
-            paletteButton.AccessibleName = "可视化配色，" + preset.Name;
-            heat.SetPalette(preset);
-            surface.SetPalette(preset);
-            waveform.SetPalette(preset);
+            paletteNames[(int)scope] = preset.Name;
+            ApplyViewPalettes();
             SavePreferences();
+        }
+
+        private void ApplyViewPalettes()
+        {
+            bool separate = settings.SeparatePalettes;
+            ColorPreset heatPalette = PaletteFor(separate ? PaletteScope.Heat : PaletteScope.Shared);
+            ColorPreset surfacePalette = separate ? PaletteFor(PaletteScope.Surface) : heatPalette;
+            paletteButton.Text = separate ? "分别配色" : heatPalette.Name;
+            paletteButton.Preview = separate ? null : heatPalette;
+            paletteButton.AccessibleName = separate ? "可视化配色，二维 " + heatPalette.Name + "，三维 " + surfacePalette.Name :
+                "可视化配色，" + heatPalette.Name;
+            heat.SetPalette(heatPalette);
+            surface.SetPalette(surfacePalette);
+            waveform.SetPalette(heatPalette);
         }
 
         private void SetBarCollapsed(bool top, bool collapsed)
         {
             if ((top ? topBarCollapsed : bottomBarCollapsed) == collapsed)
                 return;
-            if (top)
-                topBarCollapsed = collapsed;
-            else
-                bottomBarCollapsed = collapsed;
-            ApplyPresentationLayout();
+            ChangePresentation(() =>
+            {
+                if (top)
+                    topBarCollapsed = collapsed;
+                else
+                    bottomBarCollapsed = collapsed;
+            });
             SavePreferences();
         }
 
@@ -776,12 +1040,12 @@ namespace SpaceSignal
             if (fullscreenView == view)
                 return;
 
-            SuspendLayout();
-            try
+            ChangePresentation(() =>
             {
                 bool entering = fullscreenView == FullscreenView.None;
                 bool timingSourceChanged = (fullscreenView == FullscreenView.Heat) != (view == FullscreenView.Heat);
                 fullscreenView = view;
+                fullscreenHeaderVisible = false;
                 if (timingSourceChanged)
                 {
                     timingTimer.Stop();
@@ -807,13 +1071,9 @@ namespace SpaceSignal
                     Bounds = windowedBounds;
                     WindowState = windowedState;
                 }
-                ApplyPresentationLayout();
-            }
-            finally
-            {
-                ResumeLayout(true);
-            }
+            });
 
+            fullscreenHeaderTimer.Enabled = view != FullscreenView.None;
             if (view != FullscreenView.None)
                 ActiveControl = view == FullscreenView.Heat ? (Control)heat : surface;
             else
@@ -824,51 +1084,96 @@ namespace SpaceSignal
             }
         }
 
+        private void UpdateFullscreenHeader()
+        {
+            if (fullscreenView == FullscreenView.None || surfaceStyles.Visible)
+                return;
+            Point pointer = PointToClient(Cursor.Position);
+            int height = fullscreenHeaderVisible ? SignalCanvas.ChartHeaderHeight : FullscreenRevealHeight;
+            bool visible = ActiveForm == this && ClientRectangle.Contains(pointer) && pointer.Y < height &&
+                (fullscreenHeaderVisible || MouseButtons == MouseButtons.None);
+            if (fullscreenHeaderVisible == visible)
+                return;
+            fullscreenHeaderVisible = visible;
+            ApplyChartHeaderVisibility();
+        }
+
+        private void ApplyChartHeaderVisibility()
+        {
+            bool windowed = fullscreenView == FullscreenView.None;
+            bool showHeatHeader = fullscreenHeaderVisible && fullscreenView == FullscreenView.Heat;
+            bool showSurfaceHeader = fullscreenHeaderVisible && fullscreenView == FullscreenView.Surface;
+            heat.SetFullscreenHeaderVisible(showHeatHeader);
+            surface.SetFullscreenHeaderVisible(showSurfaceHeader);
+            heatRotateButton.Visible = heatFlipHorizontalButton.Visible = heatFlipVerticalButton.Visible =
+                heatResetDirectionButton.Visible = heatFullscreenButton.Visible = windowed || showHeatHeader;
+            surfaceStyleButton.Visible = windowed || showSurfaceHeader;
+            foreach (ActionButton button in surfaceCameraButtons)
+                button.Visible = windowed || showSurfaceHeader;
+        }
+
+        private void ChangePresentation(Action change)
+        {
+            changingPresentation = true;
+            try
+            {
+                // Suspend frame delivery without pausing the playback clock.
+                UpdateRefreshSchedule();
+                SuspendLayout();
+                try
+                {
+                    change();
+                    ApplyPresentationLayout();
+                }
+                finally
+                {
+                    ResumeLayout(true);
+                    WindowRepaint.RefreshTree(this);
+                }
+            }
+            finally
+            {
+                changingPresentation = false;
+                UpdateRefreshSchedule();
+            }
+        }
+
         private void ApplyPresentationLayout()
         {
             bool windowed = fullscreenView == FullscreenView.None;
             bool heatOnly = fullscreenView == FullscreenView.Heat;
-            bool showTop = windowed && !topBarCollapsed;
-            bool showBottom = windowed && !bottomBarCollapsed;
+            bool showWaveform = windowed && !bottomBarCollapsed;
 
-            SuspendLayout();
-            try
-            {
-                topBarButton.Visible = bottomBarButton.Visible = windowed;
-                settingsButton.Visible = openButton.Visible = customButton.Visible =
-                    exampleButton.Visible = paletteButton.Visible = metadata.Visible = showTop;
-                waveform.Visible = transport.Visible = showBottom;
-                if (!showBottom)
-                    waveform.SetRangeSelection(false);
+            topBarButton.Visible = bottomBarButton.Visible = windowed;
+            settingsButton.Visible = openButton.Visible = customButton.Visible =
+                exampleButton.Visible = paletteButton.Visible = transport.Visible = windowed;
+            metadata.Visible = windowed && !topBarCollapsed;
+            waveform.Visible = showWaveform;
+            if (!showWaveform)
+                waveform.SetRangeSelection(false);
 
-                heat.Visible = windowed || heatOnly;
-                surface.Visible = !heatOnly;
-                heatFrameRate.Visible = heatOnly;
-                surfaceFrameRate.Visible = !heatOnly;
-                heat.SetBottomInset(heatOnly ? FrameRateBadge.BadgeHeight + 4 : 0);
-                surface.SetExpanded(fullscreenView == FullscreenView.Surface);
-                UpdateFullscreenButton(heatFullscreenButton, fullscreenView == FullscreenView.Heat, "二维热力图");
-                UpdateFullscreenButton(surfaceFullscreenButton, fullscreenView == FullscreenView.Surface, "三维曲面图");
+            heat.Visible = windowed || heatOnly;
+            surface.Visible = !heatOnly;
+            heatFrameRate.Visible = heatOnly;
+            surfaceFrameRate.Visible = !heatOnly;
+            heat.SetChartFullscreen(heatOnly);
+            surface.SetChartFullscreen(fullscreenView == FullscreenView.Surface);
+            ApplyChartHeaderVisibility();
+            UpdateFullscreenButton(heatFullscreenButton, fullscreenView == FullscreenView.Heat, "二维热力图");
+            UpdateFullscreenButton(surfaceFullscreenButton, fullscreenView == FullscreenView.Surface, "三维曲面图", iconOnly: true);
 
-                topBarButton.Text = topBarCollapsed ? "展开上栏" : "";
-                topBarButton.Symbol = topBarCollapsed ? Glyph.Chevron : Glyph.UpChevron;
-                topBarButton.AccessibleName = topBarCollapsed ? "展开上栏" : "收起上栏";
-                bottomBarButton.Text = bottomBarCollapsed ? "展开下栏" : "";
-                bottomBarButton.Symbol = bottomBarCollapsed ? Glyph.UpChevron : Glyph.Chevron;
-                bottomBarButton.AccessibleName = bottomBarCollapsed ? "展开下栏" : "收起下栏";
-                tips.SetToolTip(topBarButton, topBarButton.AccessibleName);
-                tips.SetToolTip(bottomBarButton, bottomBarButton.AccessibleName);
-            }
-            finally
-            {
-                ResumeLayout(true);
-            }
-            Invalidate();
+            topBarButton.Symbol = topBarCollapsed ? Glyph.Chevron : Glyph.UpChevron;
+            topBarButton.AccessibleName = topBarCollapsed ? "展开数据概况" : "收起数据概况";
+            bottomBarButton.Symbol = bottomBarCollapsed ? Glyph.UpChevron : Glyph.Chevron;
+            bottomBarButton.AccessibleName = bottomBarCollapsed ? "展开电压波形" : "收起电压波形";
+            tips.SetToolTip(topBarButton, topBarButton.AccessibleName);
+            tips.SetToolTip(bottomBarButton, bottomBarButton.AccessibleName);
         }
 
-        private void UpdateFullscreenButton(ActionButton button, bool fullscreen, string name)
+        private void UpdateFullscreenButton(ActionButton button, bool fullscreen, string name, bool iconOnly = false)
         {
-            button.Text = fullscreen ? "退出全屏" : "全屏";
+            if (!iconOnly)
+                button.Text = fullscreen ? "退出全屏" : "全屏";
             button.Symbol = fullscreen ? Glyph.Restore : Glyph.Expand;
             button.Selected = fullscreen;
             button.AccessibleName = fullscreen ? "退出" + name + "全屏" : "全屏显示" + name;
@@ -881,6 +1186,8 @@ namespace SpaceSignal
                 automaticRecording = recording;
             customButton.Text = recording.IsCustom ? "自定义已开启" : "自定义模式";
             customButton.Selected = recording.IsCustom;
+            tips.SetToolTip(customButton, recording.IsCustom && !string.IsNullOrEmpty(customConfigurationName) ?
+                "当前配置：" + customConfigurationName : "编辑网格和通道分配，保存或载入配置预设。");
             clock.SetRecording(recording);
             SetSignalRange(manualScale);
             metadata.Recording = recording;
@@ -898,6 +1205,7 @@ namespace SpaceSignal
             {
                 channelSelector.EndUpdate();
             }
+            UpdateWaveformBaselineButton();
             UpdatePeakButton();
             Invalidate(new Rectangle(0, 0, ClientSize.Width, HeaderHeight));
             UpdateViews();
@@ -919,8 +1227,8 @@ namespace SpaceSignal
             string source = recording.Channels[selectedChannel].SourceDescription;
             channelSelector.AccessibleDescription = source;
             tips.SetToolTip(channelSelector, source ?? "选择要查看波形与峰值的通道。");
-            int peak = recording.PeakFrameFor(selectedChannel);
-            peakButton.Text = "峰值  " + SignalFormat.Voltage(recording.VoltageAt(peak, selectedChannel)) +
+            int peak = waveform.PeakFrame(recording, selectedChannel);
+            peakButton.Text = "峰值  " + SignalFormat.Voltage(waveform.VoltageAt(recording, peak, selectedChannel)) +
                 " V  /  " + SignalFormat.Time(recording.Times[peak]) + " s";
             PerformLayout();
         }
@@ -937,7 +1245,9 @@ namespace SpaceSignal
                 return;
             long now = Stopwatch.GetTimestamp();
             bool due = refreshCadence.AllowsFrame(now);
+            long previousLoop = clock.LoopCount;
             bool advanced = due && clock.Advance();
+            bool wrapped = clock.LoopCount != previousLoop;
             if (!clock.IsPlaying)
             {
                 SamplePosition? endingPosition = settings.PulseHold
@@ -947,23 +1257,21 @@ namespace SpaceSignal
             }
 
             UpdateFrameTiming(now);
-            if (!due || (!advanced && !settings.SmoothPlayback && !settings.PulseHold))
+            if (!due || (!advanced && !wrapped && !settings.SmoothPlayback && !settings.PulseHold))
                 return;
 
             SamplePosition position = DisplayPosition();
             SamplePosition spatialPosition = SpatialPlaybackPosition(position, now);
-            if (!advanced && !settings.SmoothPlayback && spatialPosition.Equals(lastSpatialPosition))
+            if (!advanced && !wrapped && !settings.SmoothPlayback && spatialPosition.Equals(lastSpatialPosition))
                 return;
 
             // A slow 3D render must not delay or rewind the playback timeline.
-            PresentTimeline(position, spatialPosition);
-            if (!surface.TryQueuePlaybackFrame(spatialPosition, selectedChannel, presentSurfaceFrame))
-            {
+            if (wrapped)
                 surface.CancelPlaybackRendering();
-                surface.ShowFrame(clock.Recording, spatialPosition, selectedChannel);
-            }
+            PresentTimeline(position, spatialPosition, now);
+            PresentPlaybackSurface(spatialPosition);
             // Continuous high-rate callbacks can defer a pending WM_PAINT.
-            if ((settings.SmoothPlayback || settings.PulseHold) && activeRefreshLimit > 60)
+            if (activeRefreshLimit > StandardRefreshLimit)
                 heat.PaintOverdueFrame(now);
         }
 
@@ -1007,7 +1315,7 @@ namespace SpaceSignal
                 return;
             FrameRateBadge readout = ActiveFrameRate;
             readout.ShowTiming(frameRate, frameMilliseconds);
-            if (activeRefreshLimit > 60 && readout.Visible)
+            if (activeRefreshLimit > StandardRefreshLimit && readout.Visible)
                 readout.Update();
             if (frameRate == 0)
                 timingTimer.Stop();
@@ -1015,15 +1323,43 @@ namespace SpaceSignal
 
         private void PresentSurfaceFrame(SamplePosition position)
         {
-            if (!IsDisposed && !Disposing && clock.IsPlaying && activeRefreshLimit != 0)
+            if (!IsDisposed && !Disposing &&
+                ((clock.IsPlaying && activeRefreshLimit != 0) || finalPulseTimer.Enabled))
                 surface.ShowFrame(clock.Recording, position, selectedChannel);
         }
 
-        private void PresentTimeline(SamplePosition position, SamplePosition spatialPosition)
+        private void PresentPlaybackSurface(SamplePosition position)
+        {
+            if (!surface.TryQueuePlaybackFrame(position, selectedChannel, presentSurfaceFrame))
+            {
+                surface.CancelPlaybackRendering();
+                surface.ShowFrame(clock.Recording, position, selectedChannel);
+            }
+        }
+
+        private void RefreshFinalPulse()
+        {
+            SamplePosition position = DisplayPosition();
+            SamplePosition decayed = SpatialPlaybackPosition(position, Stopwatch.GetTimestamp());
+            if (decayed.Equals(position))
+            {
+                UpdateViews();
+                return;
+            }
+            PresentTimeline(position, decayed);
+            PresentPlaybackSurface(decayed);
+        }
+
+        private void PresentTimeline(SamplePosition position, SamplePosition spatialPosition, long now = 0)
         {
             Recording recording = clock.Recording;
             lastSpatialPosition = spatialPosition;
             heat.ShowFrame(recording, spatialPosition, selectedChannel);
+            // Leave time for chart paints when the playback timer is configured above 60 FPS.
+            if (now != 0 && activeRefreshLimit > StandardRefreshLimit &&
+                now - lastPlaybackControlsRefresh < PlaybackControlsInterval)
+                return;
+            lastPlaybackControlsRefresh = now;
             waveform.ShowFrame(recording, position, selectedChannel);
             transport.ShowState(importing ? "读取中" : clock.IsPlaying ? "播放中" : clock.AtEnd ? "已播完" : "已暂停",
                 clock.IsPlaying, recording.TimeAt(position), recording.Times[recording.Count - 1]);
@@ -1032,15 +1368,17 @@ namespace SpaceSignal
         private void UpdateViews(SamplePosition? endingPosition = null)
         {
             finalPulseTimer.Stop();
-            surface.ResetPlaybackRendering(clock.IsPlaying);
             SamplePosition position = DisplayPosition();
             SamplePosition spatialPosition = endingPosition ?? position;
+            bool fading = !clock.IsPlaying && endingPosition.HasValue && !spatialPosition.Equals(position);
             if (clock.IsPlaying)
                 spatialPosition = SpatialPlaybackPosition(position, Stopwatch.GetTimestamp());
-            else
+            else if (!fading)
                 pulsePlayback.Reset();
+            surface.ResetPlaybackRendering(clock.IsPlaying || fading);
             PresentTimeline(position, spatialPosition);
-            surface.ShowFrame(clock.Recording, spatialPosition, selectedChannel);
+            if (!fading)
+                surface.ShowFrame(clock.Recording, spatialPosition, selectedChannel);
             string action = clock.IsPlaying ? "暂停" : "播放";
             if (playButton.Text != action)
             {
@@ -1049,7 +1387,7 @@ namespace SpaceSignal
             }
             playButton.Enabled = !importing && clock.Recording.Count > 1;
             restartButton.Enabled = playButton.Enabled;
-            speedButton.Enabled = playButton.Enabled;
+            speedField.Enabled = playButton.Enabled;
             loopButton.Enabled = playButton.Enabled;
             openButton.Enabled = !importing;
             customButton.Enabled = !importing;
@@ -1058,22 +1396,33 @@ namespace SpaceSignal
             waveform.Enabled = !importing;
             peakButton.Enabled = !importing;
             UpdateRefreshSchedule();
-            if (endingPosition.HasValue && !spatialPosition.Equals(position))
+            if (fading)
+            {
                 finalPulseTimer.Start();
+                PresentPlaybackSurface(spatialPosition);
+            }
         }
 
         private void UpdateRefreshSchedule()
         {
-            bool active = clock.IsPlaying && WindowState != FormWindowState.Minimized;
-            int requested = active ? refreshCadence.Limit : 0;
+            if (settings == null || Disposing || IsDisposed)
+                return;
+
+            bool active = clock.IsPlaying && !changingPresentation && WindowState != FormWindowState.Minimized;
+            int requested = active ? settings.RefreshLimit : 0;
+            if (movingOrSizing)
+                requested = Math.Min(requested, StandardRefreshLimit);
             if (requested == activeRefreshLimit)
                 return;
             activeRefreshLimit = requested;
-            refreshCadence.Reset();
+            if (active && refreshCadence.Limit != requested)
+                refreshCadence.SetLimit(requested);
+            else
+                refreshCadence.Reset();
             surface.CancelPlaybackRendering();
             highRateWakeup.Stop();
             refreshTimer.Stop();
-            if (active && (requested <= 60 || !highRateWakeup.Start(requested)))
+            if (active && (requested <= StandardRefreshLimit || !highRateWakeup.Start(requested)))
                 refreshTimer.Start();
         }
 
@@ -1091,12 +1440,15 @@ namespace SpaceSignal
             bool resume = clock.IsPlaying;
             clock.Pause();
             UpdateViews();
-            using (var dialog = new CustomGridDialog(automaticRecording, customInputs, clock.Recording.IsCustom))
+            using (var dialog = new CustomGridDialog(automaticRecording, customInputs, clock.Recording.IsCustom,
+                customConfigurationName, customBaseline))
             {
                 DialogResult result = dialog.ShowDialog(this);
                 if (result == DialogResult.OK)
                 {
                     customInputs = dialog.Inputs;
+                    customBaseline = dialog.Baseline;
+                    customConfigurationName = dialog.ConfigurationName;
                     ApplyRecording(dialog.Result);
                     return;
                 }
@@ -1113,6 +1465,8 @@ namespace SpaceSignal
 
         private async void OpenFile(object sender, EventArgs e)
         {
+            if (importing)
+                return;
             bool resume = clock.IsPlaying;
             clock.Pause();
             UpdateViews();
@@ -1121,9 +1475,7 @@ namespace SpaceSignal
             {
                 if (dialog.ShowDialog(this) != DialogResult.OK)
                 {
-                    if (resume && !clock.AtEnd)
-                        clock.Play();
-                    UpdateViews();
+                    CancelImport(resume);
                     return;
                 }
 
@@ -1152,23 +1504,44 @@ namespace SpaceSignal
             Recording recording;
             try
             {
-                recording = await Task.Run(() => Recording.LoadFile(path));
+                int? detected = await Task.Run(() => Recording.DetectHeaderlessChannelCount(path));
+                if (IsDisposed || Disposing)
+                    return;
+                int? channelCount = null;
+                if (detected.GetValueOrDefault() > 1)
+                {
+                    using (var dialog = new ImportChannelCountDialog(detected.Value))
+                    {
+                        if (dialog.ShowDialog(this) != DialogResult.OK)
+                        {
+                            CancelImport(resume);
+                            return;
+                        }
+                        channelCount = dialog.ChannelCount;
+                    }
+                }
+                recording = await Task.Run(() => Recording.LoadFile(path, channelCount));
             }
             catch (Exception ex)
             {
                 if (IsDisposed || Disposing)
                     return;
                 MessageBox.Show(this, ex.Message, "无法读取数据", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                importing = false;
-                if (resume && !clock.AtEnd)
-                    clock.Play();
-                UpdateViews();
+                CancelImport(resume);
                 return;
             }
             if (IsDisposed || Disposing)
                 return;
             importing = false;
             ApplyRecording(recording);
+        }
+
+        private void CancelImport(bool resume)
+        {
+            importing = false;
+            if (resume && !clock.AtEnd)
+                clock.Play();
+            UpdateViews();
         }
 
         protected override void Dispose(bool disposing)
@@ -1178,16 +1551,13 @@ namespace SpaceSignal
                 refreshTimer.Dispose();
                 timingTimer.Dispose();
                 finalPulseTimer.Dispose();
+                fullscreenHeaderTimer.Dispose();
                 highRateWakeup.Dispose();
-                speeds.Dispose();
                 voltageRanges.Dispose();
+                waveformBaselines.Dispose();
                 examples.Dispose();
                 surfaceStyles.Dispose();
-                foreach (ToolStripItem item in palettes.Items)
-                {
-                    if (item.Image != null)
-                        item.Image.Dispose();
-                }
+                DisposePaletteItems(palettes.Items);
                 palettes.Dispose();
                 tips.Dispose();
             }
@@ -1300,7 +1670,7 @@ namespace SpaceSignal
             int timeWidth = Math.Max(0, statusRight - left - 82);
             Theme.Label(g, timestamp ?? "", timestampWidth <= timeWidth ? Theme.NumberSmall : Theme.Tick, Theme.Text,
                 new Rectangle(left + 82, 0, timeWidth, Height));
-            Theme.Label(g, "速度", Theme.Caption, Theme.Muted, new Rectangle(Width - 217, 0, 39, Height),
+            Theme.Label(g, "倍速", Theme.Caption, Theme.Muted, new Rectangle(Width - 217, 0, 39, Height),
                 TextFormatFlags.Right);
         }
     }

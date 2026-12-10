@@ -28,35 +28,37 @@ namespace SpaceSignal
     {
         public readonly int Frame;
         public readonly double Fraction;
-        private readonly double[] retainedPeaks;
+        private readonly PulsePlayback.RetainedPulse[] retainedPeaks;
+        private readonly long pulseTimestamp;
 
         public SamplePosition(int frame, double fraction = 0)
-            : this(frame, fraction, null) { }
+            : this(frame, fraction, null, 0) { }
 
-        private SamplePosition(int frame, double fraction, double[] retainedPeaks)
+        private SamplePosition(int frame, double fraction, PulsePlayback.RetainedPulse[] retainedPeaks, long pulseTimestamp)
         {
             Frame = frame;
             Fraction = fraction;
             this.retainedPeaks = retainedPeaks;
+            this.pulseTimestamp = pulseTimestamp;
         }
 
         // The caller passes a snapshot that will never be modified after publication.
-        internal SamplePosition WithRetainedPeaks(double[] peaks)
+        internal SamplePosition WithRetainedPeaks(PulsePlayback.RetainedPulse[] peaks, long timestamp)
         {
-            return new SamplePosition(Frame, Fraction, peaks);
+            return new SamplePosition(Frame, Fraction, peaks, timestamp);
         }
 
         internal double ApplyRetainedPeak(int channel, double voltage)
         {
             if (retainedPeaks == null)
                 return voltage;
-            double peak = retainedPeaks[channel];
+            double peak = retainedPeaks[channel].ValueAt(pulseTimestamp);
             return Math.Abs(peak) > Math.Abs(voltage) ? peak : voltage;
         }
 
         public bool Equals(SamplePosition other)
         {
-            return Frame == other.Frame && Fraction == other.Fraction &&
+            return Frame == other.Frame && Fraction == other.Fraction && pulseTimestamp == other.pulseTimestamp &&
                 ReferenceEquals(retainedPeaks, other.retainedPeaks);
         }
 
@@ -67,13 +69,85 @@ namespace SpaceSignal
 
         public override int GetHashCode()
         {
-            return Frame ^ Fraction.GetHashCode() ^ (retainedPeaks == null ? 0 : retainedPeaks.GetHashCode());
+            return Frame ^ Fraction.GetHashCode() ^ pulseTimestamp.GetHashCode() ^
+                (retainedPeaks == null ? 0 : retainedPeaks.GetHashCode());
+        }
+    }
+
+    internal struct ChannelSamples
+    {
+        private readonly double[] times;
+        private readonly double[] voltages;
+        private readonly int first;
+        private readonly int count;
+        private readonly double origin;
+
+        internal ChannelSamples(double[] offsets, double[] voltages)
+            : this(offsets, voltages, 0, offsets.Length, 0) { }
+
+        private ChannelSamples(double[] times, double[] voltages, int first, int count, double origin)
+        {
+            this.times = times;
+            this.voltages = voltages;
+            this.first = first;
+            this.count = count;
+            this.origin = origin;
+        }
+
+        public int Count { get { return count; } }
+
+        public double OffsetAt(int index) { return times[SourceIndex(index)] - origin; }
+        public double VoltageAt(int index) { return voltages[SourceIndex(index)]; }
+
+        public double NearestOffset(double offset)
+        {
+            if (count == 0 || double.IsNaN(offset))
+                return offset;
+
+            int low = 0;
+            int high = count;
+            while (low < high)
+            {
+                int middle = low + (high - low) / 2;
+                if (times[first + middle] - origin < offset)
+                    low = middle + 1;
+                else
+                    high = middle;
+            }
+
+            if (low == 0)
+                return OffsetAt(0);
+            if (low == count)
+                return OffsetAt(count - 1);
+
+            double before = OffsetAt(low - 1);
+            double after = OffsetAt(low);
+            return offset - before <= after - offset ? before : after;
+        }
+
+        internal static ChannelSamples During(ChannelInput input, double start, double end)
+        {
+            double[] times = input.Source.Times;
+            int first = Array.BinarySearch(times, start);
+            int last = Array.BinarySearch(times, end);
+            first = first >= 0 ? first : ~first;
+            last = last >= 0 ? last + 1 : ~last;
+            return first < last ? new ChannelSamples(times, input.Source.Voltages[input.Index], first, last - first, start)
+                : default(ChannelSamples);
+        }
+
+        private int SourceIndex(int index)
+        {
+            if ((uint)index >= (uint)count)
+                throw new ArgumentOutOfRangeException("index");
+            return first + index;
         }
     }
 
     internal sealed class Recording
     {
         internal const int MaximumGridSize = 64;
+        internal const int MaximumAutomaticChannels = MaximumGridSize * MaximumGridSize;
         private static readonly char[] Spaces = { ' ', '\t' };
         private static readonly string[] TimeHeaders =
             { "时间", "时间(s)", "时间(秒)", "时间[s]", "时间/秒", "time", "time(s)", "time[s]", "t", "t(s)",
@@ -82,8 +156,11 @@ namespace SpaceSignal
             { "电压", "电压(v)", "电压(伏)", "电压[v]", "电压/伏", "voltage", "voltage(v)", "voltage[v]", "v" };
         private readonly double[] offsets;
         private readonly double[][] voltages;
+        private readonly double[] baselineVoltages;
+        private readonly ChannelSamples[] sourceSamples;
         private readonly int[,] channelGrid;
         private readonly int[] peakFrames;
+        private readonly int[] rawPeakFrames;
 
         public readonly string Name;
         public readonly bool IsExample;
@@ -96,11 +173,17 @@ namespace SpaceSignal
         public readonly int Rows;
         public readonly double SampleRate;
         public readonly VoltageScale Scale;
+        public readonly VoltageScale RawScale;
+        public readonly double BaselineMinimum;
+        public readonly double BaselineMaximum;
+        public readonly string BaselineName;
         public readonly int PeakFrame;
         public readonly int PeakChannel;
 
         private Recording(string name, bool example, double[] times, double[][] voltages,
-            SensorPosition[] channels, int columns, int rows, ChannelSource source = null, bool custom = false)
+            SensorPosition[] channels, int columns, int rows, ChannelSource source = null, bool custom = false,
+            ChannelSamples[] sourceSamples = null,
+            double[] baselineVoltages = null, string baselineName = null)
         {
             Name = name;
             IsExample = example;
@@ -138,6 +221,9 @@ namespace SpaceSignal
             }
             Channels = channels;
             this.voltages = voltages;
+            this.sourceSamples = sourceSamples;
+            this.baselineVoltages = baselineVoltages;
+            BaselineName = baselineName;
 
             offsets = new double[times.Length];
             for (int index = 0; index < times.Length; index++)
@@ -146,43 +232,78 @@ namespace SpaceSignal
 
             double minimum = 0;
             double maximum = 0;
+            double rawMinimum = 0;
+            double rawMaximum = 0;
+            if (HasBaseline)
+            {
+                foreach (double voltage in baselineVoltages)
+                {
+                    BaselineMinimum = Math.Min(BaselineMinimum, voltage);
+                    BaselineMaximum = Math.Max(BaselineMaximum, voltage);
+                }
+            }
             double peakMagnitude = -1;
             peakFrames = new int[channels.Length];
-            var peaksBySignal = new Dictionary<double[], int>();
+            rawPeakFrames = HasBaseline ? new int[channels.Length] : peakFrames;
+            var peaksBySignal = new Dictionary<double[], SignalPeaks>();
             for (int channel = 0; channel < InputChannelCount; channel++)
             {
                 double[] signal = voltages[channel];
-                int channelPeakFrame;
-                if (!peaksBySignal.TryGetValue(signal, out channelPeakFrame))
+                SignalPeaks peaks;
+                if (!peaksBySignal.TryGetValue(signal, out peaks))
                 {
                     double channelPeakMagnitude = -1;
+                    double channelRawPeakMagnitude = -1;
                     for (int frame = 0; frame < signal.Length; frame++)
                     {
                         double voltage = signal[frame];
+                        if (HasBaseline)
+                        {
+                            rawMinimum = Math.Min(rawMinimum, voltage);
+                            rawMaximum = Math.Max(rawMaximum, voltage);
+                            double rawMagnitude = Math.Abs(voltage);
+                            if (rawMagnitude > channelRawPeakMagnitude)
+                            {
+                                channelRawPeakMagnitude = rawMagnitude;
+                                peaks.RawFrame = frame;
+                            }
+                            voltage = VoltageDifference(voltage, baselineVoltages[frame]);
+                        }
                         minimum = Math.Min(minimum, voltage);
                         maximum = Math.Max(maximum, voltage);
                         double magnitude = Math.Abs(voltage);
                         if (magnitude > channelPeakMagnitude)
                         {
-                            channelPeakFrame = frame;
+                            peaks.Frame = frame;
                             channelPeakMagnitude = magnitude;
                         }
                     }
-                    peaksBySignal.Add(signal, channelPeakFrame);
+                    peaksBySignal.Add(signal, peaks);
                 }
 
-                peakFrames[channel] = channelPeakFrame;
-                double channelMagnitude = Math.Abs(signal[channelPeakFrame]);
+                peakFrames[channel] = peaks.Frame;
+                if (HasBaseline)
+                    rawPeakFrames[channel] = peaks.RawFrame;
+                double channelMagnitude = Math.Abs(VoltageAt(peaks.Frame, channel));
                 if (channelMagnitude > peakMagnitude ||
-                    (channelMagnitude == peakMagnitude && channelPeakFrame < PeakFrame))
+                    (channelMagnitude == peakMagnitude && peaks.Frame < PeakFrame))
                 {
                     peakMagnitude = channelMagnitude;
-                    PeakFrame = channelPeakFrame;
+                    PeakFrame = peaks.Frame;
                     PeakChannel = channel;
                 }
             }
             Scale = new VoltageScale(minimum, maximum);
+            RawScale = HasBaseline ? new VoltageScale(rawMinimum, rawMaximum) : Scale;
         }
+
+        private struct SignalPeaks
+        {
+            public int Frame;
+            public int RawFrame;
+        }
+
+        public bool HasBaseline { get { return baselineVoltages != null; } }
 
         public int Count { get { return Times.Length; } }
         public double Duration { get { return offsets[offsets.Length - 1]; } }
@@ -203,13 +324,53 @@ namespace SpaceSignal
         public double VoltageAt(int frame, int channel)
         {
             double[] signal = voltages[channel];
-            return signal == null ? 0 : signal[frame];
+            if (signal == null)
+                return 0;
+            return HasBaseline ? VoltageDifference(signal[frame], baselineVoltages[frame]) : signal[frame];
         }
 
         public double VoltageAt(SamplePosition position, int channel)
         {
             double[] signal = voltages[channel];
-            return signal == null ? 0 : position.ApplyRetainedPeak(channel, ValueAt(signal, position));
+            if (signal == null)
+                return 0;
+            double voltage = ValueAt(signal, position);
+            if (HasBaseline)
+                voltage = VoltageDifference(voltage, BaselineAt(position));
+            return position.ApplyRetainedPeak(channel, voltage);
+        }
+
+        public double RawVoltageAt(int frame, int channel)
+        {
+            double[] signal = voltages[channel];
+            return signal == null ? 0 : signal[frame];
+        }
+
+        public double RawVoltageAt(SamplePosition position, int channel)
+        {
+            double[] signal = voltages[channel];
+            return signal == null ? 0 : ValueAt(signal, position);
+        }
+
+        public double BaselineAt(int frame) { return HasBaseline ? baselineVoltages[frame] : 0; }
+        public double BaselineAt(SamplePosition position) { return HasBaseline ? ValueAt(baselineVoltages, position) : 0; }
+
+        public double BaselineAtOffset(double offset)
+        {
+            return BaselineAt(InterpolatedPosition(FrameAt(offset), offset));
+        }
+
+        public static double VoltageDifference(double voltage, double baseline)
+        {
+            double difference = voltage - baseline;
+            return double.IsInfinity(difference) ? Math.Sign(difference) * double.MaxValue : difference;
+        }
+
+        public ChannelSamples SamplesFor(int channel)
+        {
+            if ((uint)channel >= (uint)InputChannelCount)
+                return default(ChannelSamples);
+            return sourceSamples == null ? new ChannelSamples(offsets, voltages[channel]) : sourceSamples[channel];
         }
 
         internal double PeakVoltageInRange(int channel, int first, int last)
@@ -219,7 +380,7 @@ namespace SpaceSignal
             double magnitude = 0;
             for (int frame = first; frame <= last; frame++)
             {
-                double sample = signal[frame];
+                double sample = HasBaseline ? VoltageDifference(signal[frame], baselineVoltages[frame]) : signal[frame];
                 double absolute = Math.Abs(sample);
                 if (absolute >= magnitude)
                 {
@@ -251,12 +412,19 @@ namespace SpaceSignal
         }
 
         public int PeakFrameFor(int channel) { return peakFrames[channel]; }
+        public int RawPeakFrameFor(int channel) { return rawPeakFrames[channel]; }
 
         public int ChannelAt(int column, int row)
         {
             if (column < 0 || column >= Columns || row < 0 || row >= Rows)
                 return -1;
             return channelGrid[row, column] - 1;
+        }
+
+        public int RenderChannelAt(int column, int row, bool skipEmptyChannels)
+        {
+            int channel = ChannelAt(column, row);
+            return skipEmptyChannels && channel >= InputChannelCount ? -1 : channel;
         }
 
         public int FrameAt(double offset)
@@ -267,7 +435,7 @@ namespace SpaceSignal
 
         public static Recording LoadExample()
         {
-            return LoadResource("Example.CustomVoltage", "电压输出.txt");
+            return LoadResource("Example.CustomVoltage", "12_1x1_0p5hz.txt");
         }
 
         public static Recording LoadGridExample()
@@ -282,9 +450,22 @@ namespace SpaceSignal
                 return Parse(reader, name, true);
         }
 
-        public static Recording LoadFile(string path)
+        public static Recording LoadFile(string path, int? channelCount = null)
         {
-            return ReadDiskFile(path, reader => Parse(reader, Path.GetFileName(path), false, Path.GetFullPath(path)));
+            string fullPath = Path.GetFullPath(path);
+            return ReadDiskFile(fullPath, reader => Parse(reader, Path.GetFileName(fullPath), false, fullPath, channelCount));
+        }
+
+        internal static int? DetectHeaderlessChannelCount(string path)
+        {
+            return ReadDiskFile(path, reader =>
+            {
+                int lineNumber = 0;
+                TableHeader header;
+                bool keepEmptyFields;
+                string[] fields = ReadTableStart(reader, false, ref lineNumber, out header, out keepEmptyFields);
+                return header == TableHeader.None ? fields.Length - 1 : (int?)null;
+            });
         }
 
         public static ChannelSource LoadChannelSource(string path)
@@ -295,7 +476,8 @@ namespace SpaceSignal
                 SensorPosition[] positions;
                 int columns;
                 int rows;
-                return ReadTable(reader, Path.GetFileName(fullPath), fullPath, true, out positions, out columns, out rows);
+                return ReadTable(reader, Path.GetFileName(fullPath), fullPath, true,
+                    out positions, out columns, out rows);
             });
         }
 
@@ -313,75 +495,64 @@ namespace SpaceSignal
             }
         }
 
-        internal static Recording Parse(TextReader reader, string name, bool example, string path = null)
+        internal static Recording Parse(TextReader reader, string name, bool example, string path = null,
+            int? channelCount = null)
         {
             SensorPosition[] positions;
             int columns;
             int rows;
-            ChannelSource source = ReadTable(reader, name, path, false, out positions, out columns, out rows);
-            return new Recording(name, example, source.Times, source.Voltages, positions, columns, rows, source);
+            ChannelSource source = ReadTable(reader, name, path, false, out positions, out columns, out rows,
+                channelCount);
+            double[][] signals = source.Voltages;
+            if (signals.Length != positions.Length)
+                Array.Resize(ref signals, positions.Length);
+            return new Recording(name, example, source.Times, signals, positions, columns, rows, source);
         }
 
         private static ChannelSource ReadTable(TextReader reader, string name, string path, bool custom,
-            out SensorPosition[] positions, out int columns, out int rows)
+            out SensorPosition[] positions, out int columns, out int rows,
+            int? channelCount = null)
         {
-            var times = new List<double>();
-            string[] names = null;
-            List<double>[] values = null;
-            bool keepEmptyFields = false;
+            int lineNumber = 0;
+            TableHeader header;
+            bool keepEmptyFields;
+            string[] fields = ReadTableStart(reader, custom, ref lineNumber, out header, out keepEmptyFields);
+            int availableChannels = fields.Length - 1;
+            if (availableChannels < 1)
+                throw new FormatException(string.Format("第 {0} 行至少需要时间和一路电压。", lineNumber));
+            if (channelCount.HasValue && (header != TableHeader.None || channelCount.Value < 1 ||
+                channelCount.Value > availableChannels))
+                throw new FormatException("指定通道数只能用于无表头文件，且应在 1 到文件实际通道数之间。");
+
             positions = null;
             columns = rows = 1;
-            string line;
-            int lineNumber = 0;
-
-            while ((line = reader.ReadLine()) != null)
+            if (!custom)
             {
-                lineNumber++;
-                string trimmed = line.Trim();
-                if (trimmed.Length == 0 || trimmed.StartsWith("#") || trimmed.StartsWith("//"))
-                    continue;
+                positions = header == TableHeader.Channels
+                    ? ReadChannelHeaders(fields, lineNumber, out columns, out rows)
+                    : ArrangeChannels(channelCount ?? availableChannels, out columns, out rows);
+            }
 
-                string[] fields = SplitFields(keepEmptyFields || values == null ? line : trimmed);
-                if (values == null)
-                {
-                    string[] legacyFields = trimmed.Length == line.Length ? fields : SplitFields(trimmed);
-                    bool legacyHeader = legacyFields.Length == 2 &&
-                        Array.IndexOf(TimeHeaders, NormalizeHeader(legacyFields[0])) >= 0 &&
-                        Array.IndexOf(VoltageHeaders, NormalizeHeader(legacyFields[1])) >= 0;
-                    bool columnHeader = !legacyHeader && Array.IndexOf(TimeHeaders, NormalizeHeader(fields[0])) >= 0;
-                    keepEmptyFields = !legacyHeader && (columnHeader || custom);
-                    fields = keepEmptyFields ? fields : legacyFields;
+            bool hasHeader = header != TableHeader.None;
+            var times = new List<double>();
+            var names = new string[availableChannels];
+            var values = new List<double>[availableChannels];
+            for (int channel = 0; channel < values.Length; channel++)
+            {
+                if (hasHeader)
+                    names[channel] = fields[channel + 1].Trim();
+                values[channel] = new List<double>();
+            }
 
-                    if (!custom)
-                        positions = columnHeader
-                            ? ReadChannelHeaders(fields, lineNumber, out columns, out rows)
-                            : new[] { new SensorPosition("CH 01", 0, 0) };
-
-                    int channelCount = custom ? fields.Length - 1 : positions.Length;
-                    if (channelCount < 1)
-                        throw new FormatException(string.Format("第 {0} 行至少需要时间和一路电压。", lineNumber));
-
-                    names = new string[channelCount];
-                    values = new List<double>[channelCount];
-                    for (int channel = 0; channel < values.Length; channel++)
-                    {
-                        if (legacyHeader || columnHeader)
-                            names[channel] = fields[channel + 1].Trim();
-                        values[channel] = new List<double>();
-                    }
-
-                    if (legacyHeader || columnHeader)
-                        continue;
-                }
-
+            if (hasHeader)
+                fields = ReadDataFields(reader, keepEmptyFields, ref lineNumber);
+            while (fields != null)
+            {
                 int expected = values.Length + 1;
                 if (fields.Length != expected)
-                {
-                    string hint = keepEmptyFields ? "" : " 多通道可使用坐标表头或自定义模式。";
                     throw new FormatException(string.Format(
-                        "第 {0} 行有 {1} 列，应为 {2} 列（时间和 {3} 路电压）。{4}",
-                        lineNumber, fields.Length, expected, values.Length, hint));
-                }
+                        "第 {0} 行有 {1} 列，应为 {2} 列（时间和 {3} 路电压）。",
+                        lineNumber, fields.Length, expected, values.Length));
 
                 double time;
                 if (!TryReadNumber(fields[0], out time))
@@ -401,6 +572,7 @@ namespace SpaceSignal
                             lineNumber, channel + 2));
                     values[channel].Add(value);
                 }
+                fields = ReadDataFields(reader, keepEmptyFields, ref lineNumber);
             }
 
             if (times.Count == 0)
@@ -409,7 +581,68 @@ namespace SpaceSignal
             return new ChannelSource(name, path, times.ToArray(), names, Array.ConvertAll(values, signal => signal.ToArray()));
         }
 
-        public static Recording CreateCustom(ChannelInput[,] inputs)
+        private static string[] ReadTableStart(TextReader reader, bool custom, ref int lineNumber,
+            out TableHeader header, out bool keepEmptyFields)
+        {
+            string trimmed;
+            string line = ReadDataLine(reader, ref lineNumber, out trimmed);
+            if (line == null)
+                throw new FormatException("文件中没有找到采样记录。");
+
+            string[] fields = SplitFields(line);
+            string[] trimmedFields = trimmed.Length == line.Length ? fields : SplitFields(trimmed);
+            if (trimmedFields.Length == 2 &&
+                Array.IndexOf(TimeHeaders, NormalizeHeader(trimmedFields[0])) >= 0 &&
+                Array.IndexOf(VoltageHeaders, NormalizeHeader(trimmedFields[1])) >= 0)
+                header = TableHeader.Legacy;
+            else
+                header = Array.IndexOf(TimeHeaders, NormalizeHeader(fields[0])) >= 0 ? TableHeader.Channels : TableHeader.None;
+            keepEmptyFields = header != TableHeader.Legacy && (header == TableHeader.Channels || custom);
+            return keepEmptyFields ? fields : trimmedFields;
+        }
+
+        private static string[] ReadDataFields(TextReader reader, bool keepEmptyFields, ref int lineNumber)
+        {
+            string trimmed;
+            string line = ReadDataLine(reader, ref lineNumber, out trimmed);
+            return line == null ? null : SplitFields(keepEmptyFields ? line : trimmed);
+        }
+
+        private static string ReadDataLine(TextReader reader, ref int lineNumber, out string trimmed)
+        {
+            string line;
+            while ((line = reader.ReadLine()) != null)
+            {
+                lineNumber++;
+                trimmed = line.Trim();
+                if (trimmed.Length != 0 && !trimmed.StartsWith("#") && !trimmed.StartsWith("//"))
+                    return line;
+            }
+            trimmed = null;
+            return null;
+        }
+
+        internal static void AutomaticGridSize(int channelCount, out int columns, out int rows)
+        {
+            if (channelCount < 1 || channelCount > MaximumAutomaticChannels)
+                throw new FormatException("自动布局支持 1 到 " + MaximumAutomaticChannels + " 路电压，请手动指定范围内的通道数。");
+            columns = channelCount <= 15 ? channelCount : (int)Math.Ceiling(Math.Sqrt(channelCount));
+            rows = (channelCount + columns - 1) / columns;
+        }
+
+        private static SensorPosition[] ArrangeChannels(int channelCount, out int columns, out int rows)
+        {
+            AutomaticGridSize(channelCount, out columns, out rows);
+            var channels = new SensorPosition[channelCount];
+            for (int channel = 0; channel < channels.Length; channel++)
+                channels[channel] = new SensorPosition(ChannelInput.DisplayChannel(channel), channel % columns,
+                    channel / columns);
+            return channels;
+        }
+
+        private enum TableHeader { None, Legacy, Channels }
+
+        public static Recording CreateCustom(ChannelInput[,] inputs, ChannelInput baseline = null)
         {
             int rows = inputs.GetLength(0);
             int columns = inputs.GetLength(1);
@@ -435,13 +668,16 @@ namespace SpaceSignal
                 }
             }
 
-            if (assigned.Count == 0)
+            if (assigned.Count == 0 && baseline == null)
                 return new Recording("未接入数据", false, new[] { 0.0 }, new double[0][],
                     new SensorPosition[0], columns, rows, custom: true);
 
-            ChannelSource first = assigned[0].Source;
+            if (baseline != null && !signalsBySource.ContainsKey(baseline.Source))
+                signalsBySource.Add(baseline.Source, new Dictionary<int, double[]>());
+            ChannelSource first = assigned.Count > 0 ? assigned[0].Source : baseline.Source;
             double[] times = signalsBySource.Count == 1 ? first.Times : CommonTimes(signalsBySource.Keys);
             var signals = new double[assigned.Count][];
+            var sourceSamples = signalsBySource.Count > 1 ? new ChannelSamples[assigned.Count] : null;
             for (int channel = 0; channel < assigned.Count; channel++)
             {
                 ChannelInput input = assigned[channel];
@@ -451,10 +687,18 @@ namespace SpaceSignal
                     signals[channel] = input.Source.Align(input.Index, times);
                     cached.Add(input.Index, signals[channel]);
                 }
+                if (sourceSamples != null)
+                    sourceSamples[channel] = ChannelSamples.During(input, times[0], times[times.Length - 1]);
             }
 
+            double[] baselineSignal = null;
+            if (baseline != null && !signalsBySource[baseline.Source].TryGetValue(baseline.Index, out baselineSignal))
+                baselineSignal = baseline.Source.Align(baseline.Index, times);
+
             string name = signalsBySource.Count == 1 ? first.Name : signalsBySource.Count + " 个输入文件";
-            return new Recording(name, false, times, signals, positions.ToArray(), columns, rows, custom: true);
+            return new Recording(name, false, times, signals, positions.ToArray(), columns, rows, custom: true,
+                sourceSamples: sourceSamples, baselineVoltages: baselineSignal,
+                baselineName: baseline == null ? null : baseline.Description);
         }
 
         private static double[] CommonTimes(IEnumerable<ChannelSource> sources)
@@ -664,20 +908,38 @@ namespace SpaceSignal
                 return false;
 
             int prior = Frame;
-            double offset = anchor + stopwatch.Elapsed.TotalSeconds * Speed;
-            if (offset >= Recording.Duration)
+            double elapsed = stopwatch.Elapsed.TotalSeconds;
+            double duration = Recording.Duration;
+            double offset = anchor + elapsed * Speed;
+            if (offset >= duration)
             {
                 if (Loop)
                 {
-                    double crossed = Math.Floor(offset / Recording.Duration);
+                    double crossed = Math.Floor(offset / duration);
+                    if (double.IsInfinity(offset))
+                    {
+                        // Reduce real elapsed time before scaling when playback time has overflowed.
+                        double period = duration / Speed;
+                        double progress = period > 0 ? (elapsed % period) * Speed : 0;
+                        crossed = Math.Floor(elapsed / period);
+                        double untilWrap = duration - anchor;
+                        if (progress >= untilWrap)
+                        {
+                            offset = progress - untilWrap;
+                            crossed++;
+                        }
+                        else
+                            offset = anchor + progress;
+                    }
+                    else
+                        offset %= duration;
                     LoopCount = unchecked(LoopCount + (crossed >= long.MaxValue ? long.MaxValue : (long)crossed));
-                    offset %= Recording.Duration;
                     anchor = offset;
                     stopwatch.Restart();
                 }
                 else
                 {
-                    Offset = anchor = Recording.Duration;
+                    Offset = anchor = duration;
                     Frame = Recording.Count - 1;
                     stopwatch.Reset();
                     return true;

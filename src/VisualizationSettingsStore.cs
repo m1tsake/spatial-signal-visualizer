@@ -17,6 +17,12 @@ namespace SpaceSignal
         private const string ShowContours = "show-contours";
         private const string SmoothPlayback = "smooth-playback";
         private const string PulseHold = "pulse-hold";
+        private const string ReducePlaybackQuality = "reduce-playback-quality";
+        private const string PlaybackQualityThreshold = "playback-quality-threshold";
+        private const string GpuEnabled = "gpu-enabled";
+        private const string GpuAdapterId = "gpu-adapter-id";
+        private const string SeparatePalettes = "separate-palettes";
+        private const string SkipEmptyChannels = "skip-empty-channels";
         private static readonly ShortcutAction[] Actions = (ShortcutAction[])Enum.GetValues(typeof(ShortcutAction));
 
         public static VisualizationSettings Load(string directory)
@@ -30,6 +36,12 @@ namespace SpaceSignal
             bool showContours = defaults.ShowContours;
             bool smoothPlayback = defaults.SmoothPlayback;
             bool pulseHold = defaults.PulseHold;
+            bool reducePlaybackQuality = defaults.ReducePlaybackQuality;
+            int playbackQualityThreshold = defaults.PlaybackQualityThreshold;
+            bool gpuEnabled = defaults.GpuEnabled;
+            string gpuAdapterId = defaults.GpuAdapterId;
+            bool separatePalettes = defaults.SeparatePalettes;
+            bool skipEmptyChannels = defaults.SkipEmptyChannels;
             try
             {
                 using (StreamReader reader = File.OpenText(Path.Combine(directory, FileName)))
@@ -43,9 +55,14 @@ namespace SpaceSignal
                         if (separator < 1)
                             continue;
                         string name = line.Substring(0, separator).Trim();
+                        string setting = line.Substring(separator + 1);
+                        if (name == GpuAdapterId)
+                        {
+                            gpuAdapterId = setting;
+                            continue;
+                        }
                         int value;
-                        if (!int.TryParse(line.Substring(separator + 1), NumberStyles.Integer,
-                            CultureInfo.InvariantCulture, out value))
+                        if (!int.TryParse(setting, NumberStyles.Integer, CultureInfo.InvariantCulture, out value))
                             continue;
 
                         ShortcutAction action;
@@ -63,6 +80,17 @@ namespace SpaceSignal
                             smoothPlayback = value == 1;
                         else if (name == PulseHold && (value == 0 || value == 1))
                             pulseHold = value == 1;
+                        else if (name == ReducePlaybackQuality && (value == 0 || value == 1))
+                            reducePlaybackQuality = value == 1;
+                        else if (name == PlaybackQualityThreshold && value >= 1 &&
+                            value <= VisualizationSettings.MaximumPlaybackQualityThreshold)
+                            playbackQualityThreshold = value;
+                        else if (name == GpuEnabled && (value == 0 || value == 1))
+                            gpuEnabled = value == 1;
+                        else if (name == SeparatePalettes && (value == 0 || value == 1))
+                            separatePalettes = value == 1;
+                        else if (name == SkipEmptyChannels && (value == 0 || value == 1))
+                            skipEmptyChannels = value == 1;
                         else if (Enum.TryParse(name, out action) && Enum.IsDefined(typeof(ShortcutAction), action) &&
                             VisualizationSettings.IsValidShortcut((Keys)value))
                             savedShortcuts[action] = (Keys)value;
@@ -89,7 +117,8 @@ namespace SpaceSignal
                 }
             }
             return new VisualizationSettings(refreshLimit, shortcuts, showGrid, showVertices, markMissingVertices,
-                showContours, smoothPlayback, pulseHold);
+                showContours, smoothPlayback, pulseHold, reducePlaybackQuality, playbackQualityThreshold, gpuEnabled,
+                gpuAdapterId, separatePalettes, skipEmptyChannels);
         }
 
         public static bool Save(string directory, VisualizationSettings settings)
@@ -103,7 +132,13 @@ namespace SpaceSignal
                 MarkMissingVertices + "=" + (settings.MarkMissingVertices ? "1" : "0"),
                 ShowContours + "=" + (settings.ShowContours ? "1" : "0"),
                 SmoothPlayback + "=" + (settings.SmoothPlayback ? "1" : "0"),
-                PulseHold + "=" + (settings.PulseHold ? "1" : "0")
+                PulseHold + "=" + (settings.PulseHold ? "1" : "0"),
+                ReducePlaybackQuality + "=" + (settings.ReducePlaybackQuality ? "1" : "0"),
+                PlaybackQualityThreshold + "=" + settings.PlaybackQualityThreshold.ToString(CultureInfo.InvariantCulture),
+                GpuEnabled + "=" + (settings.GpuEnabled ? "1" : "0"),
+                GpuAdapterId + "=" + settings.GpuAdapterId,
+                SeparatePalettes + "=" + (settings.SeparatePalettes ? "1" : "0"),
+                SkipEmptyChannels + "=" + (settings.SkipEmptyChannels ? "1" : "0")
             };
             foreach (ShortcutAction action in Actions)
                 lines.Add(action + "=" + ((int)settings.ShortcutFor(action)).ToString(CultureInfo.InvariantCulture));

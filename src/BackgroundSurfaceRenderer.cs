@@ -20,6 +20,10 @@ namespace SpaceSignal
         private Bitmap spare;
         private Recording meshRecording;
         private SurfaceMesh mesh;
+        private string requestedGpuAdapter;
+        private int gpuOptionsVersion;
+        private int appliedGpuOptionsVersion = -1;
+        private GpuSurfaceRenderer gpu;
         private long generation;
         private bool working;
         private bool disposed;
@@ -43,9 +47,22 @@ namespace SpaceSignal
                 if (disposed || disabled)
                     return false;
 
-                pending = new Request(generation, recording, position, channel, palette, projection, style, bounds, options, present);
+                pending = new Request(generation, recording, position, channel, palette, projection, style, bounds, options,
+                    requestedGpuAdapter, gpuOptionsVersion, present);
                 StartNext();
                 return true;
+            }
+        }
+
+        public void SetGpuOptions(bool enabled, string adapterId)
+        {
+            lock (gate)
+            {
+                requestedGpuAdapter = enabled ? adapterId : null;
+                gpuOptionsVersion++;
+                ClearFrames();
+                if (!working)
+                    ReleaseGpu();
             }
         }
 
@@ -71,6 +88,8 @@ namespace SpaceSignal
             {
                 disposed = true;
                 ClearFrames();
+                if (!working)
+                    ReleaseGpu();
             }
         }
 
@@ -128,8 +147,7 @@ namespace SpaceSignal
                     graphics.Clear(Color.Transparent);
                     Theme.Prepare(graphics);
                     graphics.TranslateTransform(-request.Bounds.X, -request.Bounds.Y);
-                    mesh.Draw(graphics, request.Position, request.Channel, request.Palette, request.Projection,
-                        request.Style, request.Bounds, request.Options);
+                    DrawFrame(graphics, request);
                 }
             }
             catch (ExternalException)
@@ -155,6 +173,8 @@ namespace SpaceSignal
                     {
                         DiscardBuffer(ref buffer);
                         ReleaseMesh();
+                        if (disposed || appliedGpuOptionsVersion != gpuOptionsVersion)
+                            ReleaseGpu();
                     }
                     else
                     {
@@ -187,6 +207,41 @@ namespace SpaceSignal
                     }
                 }
             }
+        }
+
+        private void DrawFrame(Graphics graphics, Request request)
+        {
+            // Only the worker uses this Direct3D context. Pixel readback can block on the GPU.
+            if (appliedGpuOptionsVersion != request.GpuOptionsVersion)
+            {
+                ReleaseGpu();
+                appliedGpuOptionsVersion = request.GpuOptionsVersion;
+                if (request.GpuAdapter != null)
+                    gpu = GpuSurfaceRenderer.TryCreate(request.GpuAdapter);
+            }
+
+            if (gpu != null)
+            {
+                bool rendered = false;
+                try
+                {
+                    rendered = mesh.QueueGpu(gpu, request.Position, request.Channel, request.Palette, request.Projection,
+                        request.Style, request.Bounds, request.Options) && gpu.TryDraw(graphics);
+                }
+                catch (OutOfMemoryException) { }
+
+                if (rendered)
+                {
+                    if (mesh.UsesMountainSurface(request.Style))
+                        mesh.DrawVertices(graphics, request.Position, request.Channel, request.Palette, request.Projection,
+                            request.Style, request.Options);
+                    return;
+                }
+                ReleaseGpu();
+            }
+
+            mesh.Draw(graphics, request.Position, request.Channel, request.Palette, request.Projection,
+                request.Style, request.Bounds, request.Options);
         }
 
         private void Complete(RenderedFrame result)
@@ -224,6 +279,15 @@ namespace SpaceSignal
             meshRecording = null;
         }
 
+        private void ReleaseGpu()
+        {
+            if (gpu != null)
+            {
+                gpu.Dispose();
+                gpu = null;
+            }
+        }
+
         private static void DiscardBuffer(ref Bitmap buffer)
         {
             if (buffer != null)
@@ -242,11 +306,13 @@ namespace SpaceSignal
             public readonly SurfaceStyle Style;
             public readonly Rectangle Bounds;
             public readonly SurfaceDisplayOptions Options;
+            public readonly string GpuAdapter;
+            public readonly int GpuOptionsVersion;
             public readonly Action<SamplePosition> Present;
 
             public Request(long generation, Recording recording, SamplePosition position, int channel, ColorPreset palette,
                 SurfaceView.Projection projection, SurfaceStyle style, Rectangle bounds, SurfaceDisplayOptions options,
-                Action<SamplePosition> present)
+                string gpuAdapter, int gpuOptionsVersion, Action<SamplePosition> present)
             {
                 Generation = generation;
                 Recording = recording;
@@ -257,6 +323,8 @@ namespace SpaceSignal
                 Style = style;
                 Bounds = bounds;
                 Options = options;
+                GpuAdapter = gpuAdapter;
+                GpuOptionsVersion = gpuOptionsVersion;
                 Present = present;
             }
         }

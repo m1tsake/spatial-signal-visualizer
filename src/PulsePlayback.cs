@@ -12,16 +12,14 @@ namespace SpaceSignal
         private long lastPositionVersion;
         private long lastLoopCount;
         private int lastFrame;
-        private double[] heldPeaks;
-        private long[] expiresAt;
-        private double[] snapshot;
+        private RetainedPulse[] heldPeaks;
+        private RetainedPulse[] snapshot;
         private long nextExpiration = long.MaxValue;
 
         public void Reset()
         {
             recording = null;
             heldPeaks = null;
-            expiresAt = null;
             snapshot = null;
             nextExpiration = long.MaxValue;
         }
@@ -37,15 +35,9 @@ namespace SpaceSignal
                 this.recording = recording;
                 int channels = recording.InputChannelCount;
                 if (newRecording)
-                {
-                    heldPeaks = new double[channels];
-                    expiresAt = new long[channels];
-                }
+                    heldPeaks = new RetainedPulse[channels];
                 else
-                {
                     Array.Clear(heldPeaks, 0, heldPeaks.Length);
-                    Array.Clear(expiresAt, 0, expiresAt.Length);
-                }
                 snapshot = null;
                 nextExpiration = long.MaxValue;
                 lastFrame = position.Frame - 1;
@@ -57,7 +49,7 @@ namespace SpaceSignal
             lastPositionVersion = positionVersion;
             lastLoopCount = loopCount;
             lastFrame = position.Frame;
-            return snapshot == null ? position : position.WithRetainedPeaks(snapshot);
+            return snapshot == null ? position : position.WithRetainedPeaks(snapshot, timestamp);
         }
 
         private void UpdateHeldPeaks(Recording recording, int frame, long now, long crossedLoops)
@@ -67,27 +59,29 @@ namespace SpaceSignal
             long expiration = now + HoldTicks;
             for (int channel = 0; channel < heldPeaks.Length; channel++)
             {
-                double held = now < expiresAt[channel] ? heldPeaks[channel] : 0;
+                RetainedPulse held = heldPeaks[channel];
                 double observed = FindObservedPeak(recording, channel, frame, crossedLoops);
-                if (observed != 0 && Math.Abs(observed) >= Math.Abs(held))
+                if (observed != 0 && Math.Abs(observed) >= Math.Abs(held.ValueAt(now)))
                 {
-                    held = observed;
-                    expiresAt[channel] = expiration;
-                }
-                if (held != 0)
-                    nextExpiration = Math.Min(nextExpiration, expiresAt[channel]);
-                if (held != heldPeaks[channel])
-                {
+                    held = new RetainedPulse(observed, expiration);
                     heldPeaks[channel] = held;
                     changed = true;
                 }
+                else if (held.Peak != 0 && held.ExpiresAt <= now)
+                {
+                    held = default(RetainedPulse);
+                    heldPeaks[channel] = held;
+                    changed = true;
+                }
+                if (held.Peak != 0)
+                    nextExpiration = Math.Min(nextExpiration, held.ExpiresAt);
             }
 
             if (nextExpiration == long.MaxValue)
                 snapshot = null;
             else if (changed)
                 // A queued renderer may still be using the previous snapshot.
-                snapshot = (double[])heldPeaks.Clone();
+                snapshot = (RetainedPulse[])heldPeaks.Clone();
         }
 
         private double FindObservedPeak(Recording recording, int channel, int frame, long crossedLoops)
@@ -100,6 +94,29 @@ namespace SpaceSignal
             double beforeWrap = recording.PeakVoltageInRange(channel, lastFrame + 1, recording.Count - 1);
             double afterWrap = recording.PeakVoltageInRange(channel, 0, frame);
             return Math.Abs(afterWrap) >= Math.Abs(beforeWrap) ? afterWrap : beforeWrap;
+        }
+
+        internal struct RetainedPulse
+        {
+            public readonly double Peak;
+            public readonly long ExpiresAt;
+
+            public RetainedPulse(double peak, long expiresAt)
+            {
+                Peak = peak;
+                ExpiresAt = expiresAt;
+            }
+
+            public double ValueAt(long timestamp)
+            {
+                long remaining = ExpiresAt - timestamp;
+                if (remaining <= 0)
+                    return 0;
+                if (remaining >= HoldTicks)
+                    return Peak;
+                double fraction = remaining / (double)HoldTicks;
+                return Peak * fraction * fraction;
+            }
         }
     }
 }

@@ -21,6 +21,9 @@ namespace SpaceSignal
 
     internal sealed class VisualizationSettings
     {
+        public const int DefaultPlaybackQualityThreshold = 400;
+        public const int MaximumPlaybackQualityThreshold = Recording.MaximumGridSize * Recording.MaximumGridSize;
+
         private const Keys Modifiers = Keys.Control | Keys.Shift | Keys.Alt;
         private const Keys KeyboardBits = Keys.KeyCode | Modifiers;
 
@@ -45,10 +48,17 @@ namespace SpaceSignal
 
         public VisualizationSettings(int refreshLimit, IDictionary<ShortcutAction, Keys> shortcuts,
             bool showGrid = true, bool showVertices = true, bool markMissingVertices = true, bool showContours = false,
-            bool smoothPlayback = false, bool pulseHold = false)
+            bool smoothPlayback = false, bool pulseHold = false, bool reducePlaybackQuality = true,
+            int playbackQualityThreshold = DefaultPlaybackQualityThreshold, bool gpuEnabled = false, string gpuAdapterId = "",
+            bool separatePalettes = false, bool skipEmptyChannels = false)
         {
             if (refreshLimit < 1)
                 throw new ArgumentOutOfRangeException("refreshLimit");
+            if (playbackQualityThreshold < 1 || playbackQualityThreshold > MaximumPlaybackQualityThreshold)
+                throw new ArgumentOutOfRangeException("playbackQualityThreshold");
+            if (gpuAdapterId != null && (gpuAdapterId.IndexOf('\r') >= 0 || gpuAdapterId.IndexOf('\n') >= 0))
+                throw new ArgumentException("The GPU adapter ID must fit on one line.", "gpuAdapterId");
+
             RefreshLimit = refreshLimit;
             ShowGrid = showGrid;
             ShowVertices = showVertices;
@@ -56,6 +66,12 @@ namespace SpaceSignal
             ShowContours = showContours;
             SmoothPlayback = smoothPlayback;
             PulseHold = pulseHold;
+            ReducePlaybackQuality = reducePlaybackQuality;
+            PlaybackQualityThreshold = playbackQualityThreshold;
+            GpuEnabled = gpuEnabled;
+            GpuAdapterId = gpuAdapterId ?? string.Empty;
+            SeparatePalettes = separatePalettes;
+            SkipEmptyChannels = skipEmptyChannels;
 
             foreach (var entry in DefaultShortcuts)
             {
@@ -83,6 +99,12 @@ namespace SpaceSignal
         public bool ShowContours { get; private set; }
         public bool SmoothPlayback { get; private set; }
         public bool PulseHold { get; private set; }
+        public bool ReducePlaybackQuality { get; private set; }
+        public int PlaybackQualityThreshold { get; private set; }
+        public bool GpuEnabled { get; private set; }
+        public string GpuAdapterId { get; private set; }
+        public bool SeparatePalettes { get; private set; }
+        public bool SkipEmptyChannels { get; private set; }
 
         public Keys ShortcutFor(ShortcutAction action)
         {

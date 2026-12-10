@@ -10,6 +10,9 @@ namespace SpaceSignal
         private const string FileName = "visualize-view.ini";
         public static readonly double[] Speeds = { 0.25, 0.5, 1, 2, 4 };
         public string Palette;
+        public string HeatPalette = string.Empty;
+        public string SurfacePalette = string.Empty;
+        public HeatOrientation HeatOrientation = new HeatOrientation(0, false);
         public SurfaceStyle Style;
         public bool Loop;
         public double Speed = 1;
@@ -24,6 +27,8 @@ namespace SpaceSignal
             try { lines = File.ReadAllLines(Path.Combine(directory, FileName)); }
             catch (IOException) { return result; }
             catch (UnauthorizedAccessException) { return result; }
+            int quarterTurns = 0;
+            bool mirrored = false;
             foreach (string line in lines)
             {
                 int separator = line.IndexOf('=');
@@ -33,6 +38,19 @@ namespace SpaceSignal
                 switch (line.Substring(0, separator))
                 {
                     case "palette": result.Palette = value; break;
+                    case "heat-palette": result.HeatPalette = value; break;
+                    case "surface-palette": result.SurfacePalette = value; break;
+                    case "heat-rotation":
+                        int turns;
+                        if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out turns) &&
+                            turns >= 0 && turns <= 3)
+                            quarterTurns = turns;
+                        break;
+                    case "heat-mirrored":
+                        bool flip;
+                        if (bool.TryParse(value, out flip))
+                            mirrored = flip;
+                        break;
                     case "style":
                         SurfaceStyle style;
                         if (Enum.TryParse(value, out style) && Enum.IsDefined(typeof(SurfaceStyle), style))
@@ -43,7 +61,7 @@ namespace SpaceSignal
                     case "bottom-bar-collapsed": bool.TryParse(value, out result.BottomBarCollapsed); break;
                     case "speed":
                         double speed;
-                        if (ReadNumber(value, out speed) && Array.IndexOf(Speeds, speed) >= 0)
+                        if (TryReadSpeed(value, CultureInfo.InvariantCulture, out speed))
                             result.Speed = speed;
                         break;
                     case "range":
@@ -55,6 +73,7 @@ namespace SpaceSignal
                         break;
                 }
             }
+            result.HeatOrientation = new HeatOrientation(quarterTurns, mirrored);
             return result;
         }
 
@@ -63,7 +82,10 @@ namespace SpaceSignal
             var lines = new List<string> {
                 "palette=" + Palette, "style=" + Style, "loop=" + Loop,
                 "speed=" + Speed.ToString("R", CultureInfo.InvariantCulture),
-                "top-bar-collapsed=" + TopBarCollapsed, "bottom-bar-collapsed=" + BottomBarCollapsed
+                "top-bar-collapsed=" + TopBarCollapsed, "bottom-bar-collapsed=" + BottomBarCollapsed,
+                "heat-palette=" + HeatPalette, "surface-palette=" + SurfacePalette,
+                "heat-rotation=" + HeatOrientation.QuarterTurns.ToString(CultureInfo.InvariantCulture),
+                "heat-mirrored=" + HeatOrientation.Mirrored
             };
             if (Range != null)
                 lines.Add("range=" + Range.Minimum.ToString("R", CultureInfo.InvariantCulture) + "," +
@@ -75,6 +97,11 @@ namespace SpaceSignal
         {
             return double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out number) &&
                 !double.IsInfinity(number) && !double.IsNaN(number);
+        }
+
+        public static bool TryReadSpeed(string text, CultureInfo culture, out double speed)
+        {
+            return double.TryParse(text, NumberStyles.Float, culture, out speed) && speed > 0 && !double.IsInfinity(speed);
         }
     }
 }

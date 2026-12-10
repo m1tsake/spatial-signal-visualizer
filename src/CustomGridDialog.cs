@@ -14,19 +14,33 @@ namespace SpaceSignal
         private readonly Label columnsLabel = MakeLabel("列");
         private readonly Label rowsLabel = MakeLabel("行");
         private readonly Label summary = MakeLabel("");
-        private readonly Label hint = MakeLabel("选择一个显示位置，再从下方指定它的数据文件和通道。");
+        private readonly Label nameLabel = MakeLabel("配置名称");
+        private readonly Label presetsLabel = MakeLabel("已保存预设");
+        private readonly Label baselineLabel = MakeLabel("");
         private readonly Label selection = MakeLabel("");
         private readonly Label fileLabel = MakeLabel("数据文件");
         private readonly Label inputLabel = MakeLabel("文件内通道");
         private readonly Label status = MakeLabel("");
         private readonly DataGridView grid = new DataGridView();
+        private readonly TextBox configurationName = new TextBox
+        {
+            AccessibleName = "配置名称",
+            BackColor = Theme.Card,
+            BorderStyle = BorderStyle.FixedSingle,
+            MaxLength = 80
+        };
+        private readonly ComboBox presets = MakeSelector("已保存预设");
         private readonly ComboBox files = MakeSelector("数据文件");
         private readonly ComboBox sourceChannels = MakeSelector("文件内通道");
         private readonly ActionButton addFiles = new ActionButton("添加文件…", Glyph.Folder);
         private readonly ActionButton clearAll = new ActionButton("清空分配", Glyph.None);
+        private readonly ActionButton exportPreset = new ActionButton("导出配置", Glyph.None);
+        private readonly ActionButton loadPreset = new ActionButton("载入", Glyph.None);
         private readonly ActionButton bind = new ActionButton("分配到选中格", Glyph.None);
         private readonly ActionButton clearCell = new ActionButton("清除此格", Glyph.None);
         private readonly ActionButton fill = new ActionButton("顺序填空", Glyph.None);
+        private readonly ActionButton setBaseline = new ActionButton("设为基线", Glyph.None);
+        private readonly ActionButton clearBaseline = new ActionButton("清除基线", Glyph.None);
         private readonly ActionButton exit = new ActionButton("退出自定义", Glyph.None);
         private readonly ActionButton cancel = new ActionButton("取消", Glyph.None);
         private readonly ActionButton apply = new ActionButton("应用", Glyph.None, true);
@@ -34,16 +48,21 @@ namespace SpaceSignal
         private readonly ToolTip tips = new ToolTip();
         private readonly List<ChannelSource> sources = new List<ChannelSource>();
         private readonly ChannelInput[,] draft = new ChannelInput[Recording.MaximumGridSize, Recording.MaximumGridSize];
+        private readonly CustomGridPresetStore presetStore = new CustomGridPresetStore(Application.StartupPath);
         private readonly bool canExit;
         private int columns;
         private int rows;
         private int assigned;
         private string busyMessage;
+        private string feedback;
 
         public ChannelInput[,] Inputs { get; private set; }
+        public ChannelInput Baseline { get; private set; }
         public Recording Result { get; private set; }
+        public string ConfigurationName { get { return configurationName.Text.Trim(); } }
 
-        public CustomGridDialog(Recording automatic, ChannelInput[,] previous, bool active)
+        public CustomGridDialog(Recording automatic, ChannelInput[,] previous, bool active, string previousName = null,
+            ChannelInput previousBaseline = null)
         {
             canExit = active;
             Text = "自定义模式";
@@ -53,8 +72,8 @@ namespace SpaceSignal
             ForeColor = Theme.Text;
             AutoScaleMode = AutoScaleMode.None;
             StartPosition = FormStartPosition.CenterParent;
-            ClientSize = new Size(760, 548);
-            MinimumSize = new Size(660, 460);
+            ClientSize = new Size(760, 584);
+            MinimumSize = new Size(660, 496);
             MaximizeBox = false;
             MinimizeBox = false;
             ShowIcon = false;
@@ -64,6 +83,8 @@ namespace SpaceSignal
             SuspendLayout();
             columns = previous == null ? automatic.Columns : previous.GetLength(1);
             rows = previous == null ? automatic.Rows : previous.GetLength(0);
+            configurationName.Text = previousName ?? "";
+            Baseline = previousBaseline;
             columnCount.Value = columns;
             rowCount.Value = rows;
             if (previous != null)
@@ -92,6 +113,8 @@ namespace SpaceSignal
                     }
                 }
             }
+            if (Baseline != null && !sources.Contains(Baseline.Source))
+                sources.Add(Baseline.Source);
 
             ConfigureGrid();
             files.DropDownWidth = 580;
@@ -105,22 +128,46 @@ namespace SpaceSignal
             rowCount.TabIndex = 1;
             addFiles.TabIndex = 2;
             clearAll.TabIndex = 3;
-            grid.TabIndex = 4;
-            files.TabIndex = 5;
-            sourceChannels.TabIndex = 6;
-            bind.TabIndex = 7;
-            clearCell.TabIndex = 8;
-            fill.TabIndex = 9;
-            exit.TabIndex = 10;
-            cancel.TabIndex = 11;
-            apply.TabIndex = 12;
+            configurationName.TabIndex = 4;
+            exportPreset.TabIndex = 5;
+            presets.TabIndex = 6;
+            loadPreset.TabIndex = 7;
+            grid.TabIndex = 8;
+            files.TabIndex = 9;
+            sourceChannels.TabIndex = 10;
+            bind.TabIndex = 11;
+            clearCell.TabIndex = 12;
+            fill.TabIndex = 13;
+            setBaseline.TabIndex = 14;
+            clearBaseline.TabIndex = 15;
+            exit.TabIndex = 16;
+            cancel.TabIndex = 17;
+            apply.TabIndex = 18;
 
-            columnCount.ValueChanged += (sender, args) => ResizeGrid();
-            rowCount.ValueChanged += (sender, args) => ResizeGrid();
+            columnCount.ValueChanged += ResizeGrid;
+            rowCount.ValueChanged += ResizeGrid;
+            configurationName.TextChanged += (sender, args) =>
+            {
+                feedback = null;
+                UpdateButtons();
+            };
+            presets.SelectedIndexChanged += (sender, args) => UpdateButtons();
+            exportPreset.Click += ExportPreset;
+            loadPreset.Click += LoadPreset;
             addFiles.Click += AddFiles;
             bind.Click += (sender, args) => BindCurrent();
             clearCell.Click += (sender, args) => ClearCurrent();
             fill.Click += (sender, args) => FillEmpty();
+            setBaseline.Click += (sender, args) =>
+            {
+                Baseline = new ChannelInput((ChannelSource)files.SelectedItem, sourceChannels.SelectedIndex);
+                UpdateMapping("已设置基线");
+            };
+            clearBaseline.Click += (sender, args) =>
+            {
+                Baseline = null;
+                UpdateMapping("已恢复 0 V 基线");
+            };
             clearAll.Click += (sender, args) =>
             {
                 Array.Clear(draft, 0, draft.Length);
@@ -136,11 +183,16 @@ namespace SpaceSignal
             selection.Font = Theme.Heading;
             status.ForeColor = Theme.Accent;
             tips.SetToolTip(fill, "从文件的第 1 路开始，按从左到右、从上到下的顺序填入空格。");
+            tips.SetToolTip(exportPreset, "将当前网格、通道分配和基线导出到 " + presetStore.DirectoryPath);
+            tips.SetToolTip(loadPreset, "载入到当前编辑区，点击“应用”后切换显示。");
+            tips.SetToolTip(setBaseline, "用选中的文件内通道计算热力图和三维图的相对电压。");
             Controls.AddRange(new Control[] { columnsLabel, columnCount, rowsLabel, rowCount, summary, addFiles,
-                clearAll, hint, grid, selection, fileLabel, files, inputLabel, sourceChannels, bind, clearCell,
-                fill, footerDivider, status, exit, cancel, apply });
+                clearAll, nameLabel, configurationName, exportPreset, presetsLabel, presets, loadPreset, baselineLabel,
+                grid, selection, fileLabel, files, inputLabel, sourceChannels, bind, clearCell, fill, setBaseline, clearBaseline,
+                footerDivider, status, exit, cancel, apply });
             grid.RowCount = columns * rows;
             grid.CurrentCell = grid[0, 0];
+            RefreshPresets();
             UpdateMapping();
             ShowCurrentBinding();
             ResumeLayout(true);
@@ -164,8 +216,17 @@ namespace SpaceSignal
             summary.SetBounds(209, 13, right - 232 - 209, 29);
             addFiles.SetBounds(right - 118, 12, 118, 31);
             clearAll.SetBounds(addFiles.Left - 101, 12, 93, 31);
-            hint.SetBounds(margin, 48, width, 20);
-            grid.SetBounds(margin, 75, width, Math.Max(80, editor - 85));
+            int presetSplit = margin + width / 2;
+            nameLabel.SetBounds(margin, 48, 58, 29);
+            exportPreset.SetBounds(presetSplit - 98, 48, 82, 29);
+            configurationName.SetBounds(nameLabel.Right, 51, exportPreset.Left - nameLabel.Right - 8,
+                configurationName.PreferredHeight);
+            presetsLabel.SetBounds(presetSplit, 48, 72, 29);
+            loadPreset.SetBounds(right - 60, 48, 60, 29);
+            presets.SetBounds(presetsLabel.Right, 51, loadPreset.Left - presetsLabel.Right - 8, presets.PreferredHeight);
+            presets.DropDownWidth = Math.Max(presets.Width, 300);
+            baselineLabel.SetBounds(margin, 84, width, 20);
+            grid.SetBounds(margin, 111, width, Math.Max(80, editor - 121));
             selection.SetBounds(margin, editor, width, 25);
 
             int split = margin + width * 3 / 5;
@@ -176,6 +237,8 @@ namespace SpaceSignal
             bind.SetBounds(margin, editor + 80, 120, 30);
             clearCell.SetBounds(bind.Right + 8, bind.Top, 92, 30);
             fill.SetBounds(clearCell.Right + 8, bind.Top, 92, 30);
+            setBaseline.SetBounds(fill.Right + 20, bind.Top, 92, 30);
+            clearBaseline.SetBounds(setBaseline.Right + 8, bind.Top, 92, 30);
 
             int footer = ClientSize.Height - 51;
             footerDivider.SetBounds(margin, footer - 8, width, 1);
@@ -274,7 +337,7 @@ namespace SpaceSignal
             return index < 0 || index >= rows * columns ? null : draft[index / columns, index % columns];
         }
 
-        private void ResizeGrid()
+        private void ResizeGrid(object sender, EventArgs e)
         {
             int index = Math.Max(CurrentIndex, 0);
             int row = index / columns;
@@ -366,8 +429,9 @@ namespace SpaceSignal
             ShowCurrentBinding();
         }
 
-        private void UpdateMapping()
+        private void UpdateMapping(string message = null)
         {
+            feedback = message;
             assigned = 0;
             for (int row = 0; row < rows; row++)
             {
@@ -378,6 +442,8 @@ namespace SpaceSignal
                 }
             }
             summary.Text = "共 " + (columns * rows) + " 格 · 已分配 " + assigned;
+            baselineLabel.Text = "基线   " + (Baseline == null ? "0 V" : Baseline.Description);
+            tips.SetToolTip(baselineLabel, Baseline == null ? "" : Baseline.Description);
             grid.Invalidate();
             UpdateButtons();
         }
@@ -393,10 +459,116 @@ namespace SpaceSignal
             bind.Enabled = ready && hasCell && hasSource && sourceChannels.SelectedIndex >= 0;
             clearCell.Enabled = ready && InputAt(CurrentIndex) != null;
             fill.Enabled = ready && hasSource && assigned < rows * columns;
+            setBaseline.Enabled = ready && hasSource && sourceChannels.SelectedIndex >= 0;
+            clearBaseline.Enabled = ready && Baseline != null;
             clearAll.Enabled = ready && assigned > 0;
+            configurationName.Enabled = ready;
+            exportPreset.Enabled = ready && ConfigurationName.Length > 0;
+            presets.Enabled = ready;
+            loadPreset.Enabled = ready && presets.SelectedItem is CustomGridPreset;
             apply.Enabled = ready;
             exit.Enabled = ready;
-            status.Text = busyMessage ?? (assigned == 0 ? "所有通道显示为 0 V。" : "");
+            status.Text = busyMessage ?? feedback ?? (assigned == 0 ? "所有通道显示为 0 V。" : "");
+        }
+
+        private void RefreshPresets(CustomGridPreset selection = null)
+        {
+            List<CustomGridPreset> saved;
+            try { saved = presetStore.List(); }
+            catch (IOException) { return; }
+            catch (UnauthorizedAccessException) { return; }
+
+            presets.BeginUpdate();
+            try
+            {
+                presets.Items.Clear();
+                if (saved.Count == 0)
+                    presets.Items.Add("暂无预设");
+                else
+                    presets.Items.AddRange(saved.ToArray());
+                int index = saved.FindIndex(preset => selection != null &&
+                    string.Equals(preset.Path, selection.Path, StringComparison.OrdinalIgnoreCase));
+                presets.SelectedIndex = Math.Max(0, index);
+            }
+            finally { presets.EndUpdate(); }
+        }
+
+        private void ExportPreset(object sender, EventArgs e)
+        {
+            string name = ConfigurationName;
+            try
+            {
+                CustomGridPreset replacement = presetStore.List().Find(preset =>
+                    string.Equals(preset.Name, name, StringComparison.OrdinalIgnoreCase));
+                if (replacement != null &&
+                    MessageBox.Show(this, "已保存同名预设“" + replacement.Name + "”。是否覆盖？", "导出配置",
+                        MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+                    return;
+
+                CustomGridPreset exported = presetStore.Save(name, CopyInputs(), replacement, Baseline);
+                RefreshPresets(exported);
+                feedback = "已导出 “" + name + "”";
+                UpdateButtons();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, ex.Message, "无法导出配置", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
+        private async void LoadPreset(object sender, EventArgs e)
+        {
+            var preset = (CustomGridPreset)presets.SelectedItem;
+            busyMessage = "正在载入预设和数据文件…";
+            UpdateButtons();
+            CustomGridMapping mapping;
+            try { mapping = await Task.Run(() => presetStore.Load(preset)); }
+            catch (Exception ex)
+            {
+                if (IsDisposed || Disposing)
+                    return;
+                busyMessage = null;
+                UpdateButtons();
+                MessageBox.Show(this, ex.Message, "无法载入预设", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            if (IsDisposed || Disposing)
+                return;
+
+            ChannelInput[,] inputs = mapping.Inputs;
+            Baseline = mapping.Baseline;
+            var loaded = new Dictionary<string, ChannelSource>(StringComparer.OrdinalIgnoreCase);
+            foreach (ChannelInput input in inputs)
+            {
+                if (input != null)
+                    loaded[input.Source.Path] = input.Source;
+            }
+            if (Baseline != null)
+                loaded[Baseline.Source.Path] = Baseline.Source;
+            sources.RemoveAll(source => loaded.ContainsKey(source.Path));
+            sources.AddRange(loaded.Values);
+            UpdateFileSelector(sources.Count > 0 ? sources[0] : null);
+
+            Array.Clear(draft, 0, draft.Length);
+            columns = inputs.GetLength(1);
+            rows = inputs.GetLength(0);
+            for (int row = 0; row < rows; row++)
+            {
+                for (int column = 0; column < columns; column++)
+                    draft[row, column] = inputs[row, column];
+            }
+            columnCount.ValueChanged -= ResizeGrid;
+            rowCount.ValueChanged -= ResizeGrid;
+            columnCount.Value = columns;
+            rowCount.Value = rows;
+            columnCount.ValueChanged += ResizeGrid;
+            rowCount.ValueChanged += ResizeGrid;
+            grid.RowCount = columns * rows;
+            grid.CurrentCell = grid[0, 0];
+            configurationName.Text = preset.Name;
+            busyMessage = null;
+            UpdateMapping("已载入 “" + preset.Name + "”");
+            ShowCurrentBinding();
         }
 
         private async void AddFiles(object sender, EventArgs e)
@@ -450,6 +622,8 @@ namespace SpaceSignal
 
             ChannelSource prior = sources[index];
             sources[index] = source;
+            if (Baseline != null && Baseline.Source == prior)
+                Baseline = Baseline.Index < source.ChannelNames.Length ? new ChannelInput(source, Baseline.Index) : null;
             for (int row = 0; row < draft.GetLength(0); row++)
             {
                 for (int column = 0; column < draft.GetLength(1); column++)
@@ -461,7 +635,7 @@ namespace SpaceSignal
             }
         }
 
-        private async void Apply(object sender, EventArgs e)
+        private ChannelInput[,] CopyInputs()
         {
             var inputs = new ChannelInput[rows, columns];
             for (int row = 0; row < rows; row++)
@@ -469,13 +643,19 @@ namespace SpaceSignal
                 for (int column = 0; column < columns; column++)
                     inputs[row, column] = draft[row, column];
             }
+            return inputs;
+        }
 
+        private async void Apply(object sender, EventArgs e)
+        {
+            ChannelInput[,] inputs = CopyInputs();
+            ChannelInput baseline = Baseline;
             busyMessage = "正在应用网格…";
             UpdateButtons();
             Recording recording;
             try
             {
-                recording = await Task.Run(() => Recording.CreateCustom(inputs));
+                recording = await Task.Run(() => Recording.CreateCustom(inputs, baseline));
             }
             catch (Exception ex)
             {
