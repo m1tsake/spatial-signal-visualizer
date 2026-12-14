@@ -15,16 +15,19 @@ namespace SpaceSignal
         private const double PlaybackRasterScale = 0.75;
         private const int PaletteSteps = 1024;
         private const int ParallelPixels = 320000;
-        private const int BandsPerWorker = 4;
         private static readonly int WorkerCount = Math.Max(1, Math.Min(4, Environment.ProcessorCount - 1));
+        // On dense, steep surfaces many triangles cover the same pixels. Reserve
+        // extra workers for those frames, leaving capacity for the UI and other apps.
+        private static readonly int DenseWorkerCount = Math.Max(WorkerCount, Math.Min(10, Environment.ProcessorCount / 2));
         private readonly int[] colorTable = new int[PaletteSteps + 1];
         private readonly int[] sideColorTable = new int[PaletteSteps + 1];
         private readonly int[] contourColors = new int[ContourLines.Divisions];
         private readonly ParallelOptions parallelOptions = new ParallelOptions { MaxDegreeOfParallelism = WorkerCount };
-        private readonly List<int>[] bands = new List<int>[WorkerCount * BandsPerWorker];
+        private readonly List<int>[] bands = new List<int>[Math.Max(WorkerCount * 4, DenseWorkerCount * 2)];
         private Triangle[] triangles;
         private int triangleCount;
         private bool batchTriangles;
+        private bool reverseOrder;
         private int bandHeight;
         private int firstRow;
         private int lastRow;
@@ -67,6 +70,7 @@ namespace SpaceSignal
 
             int count = width * height;
             batchTriangles = WorkerCount > 1 && count >= ParallelPixels;
+            reverseOrder = false;
             ClearTriangles();
             if (pixels == null || pixels.Length < count)
             {
@@ -141,7 +145,7 @@ namespace SpaceSignal
             lastRow = -1;
         }
 
-        private void RasterizeTriangles()
+        private void RasterizeTriangles(bool nearRowsLast)
         {
             int rowCount = lastRow - firstRow + 1;
             if (candidatePixels < ParallelPixels || rowCount < WorkerCount)
@@ -151,7 +155,10 @@ namespace SpaceSignal
                 return;
             }
 
-            bandHeight = (rowCount + bands.Length - 1) / bands.Length;
+            bool dense = candidatePixels >= 4000000;
+            parallelOptions.MaxDegreeOfParallelism = dense ? DenseWorkerCount : WorkerCount;
+            int bandLimit = dense ? bands.Length : WorkerCount * 4;
+            bandHeight = (rowCount + bandLimit - 1) / bandLimit;
             int bandCount = (rowCount + bandHeight - 1) / bandHeight;
             for (int band = 0; band < bandCount; band++)
             {
@@ -160,15 +167,19 @@ namespace SpaceSignal
                 else
                     bands[band].Clear();
             }
-            for (int index = 0; index < triangleCount; index++)
+            // Cells are submitted in increasing row order. Visit near rows first
+            // so the depth test can reject hidden samples before shading them.
+            reverseOrder = nearRowsLast;
+            for (int i = 0; i < triangleCount; i++)
             {
+                int index = reverseOrder ? triangleCount - 1 - i : i;
                 int first = (triangles[index].Top - firstRow) / bandHeight;
                 int last = (triangles[index].Bottom - firstRow) / bandHeight;
                 for (int band = first; band <= last; band++)
                     bands[band].Add(index);
             }
 
-            // Each worker owns whole rows and visits triangles in their original submission order.
+            // Each worker owns whole rows and sees the same triangle order.
             Parallel.For(0, bandCount, parallelOptions, DrawBand);
         }
 
@@ -232,7 +243,8 @@ namespace SpaceSignal
                         continue;
 
                     float distance = (float)(a.Depth + u * depthU + v * depthV);
-                    if (pixels[pixel] != 0 && distance <= depth[pixel])
+                    // At equal depth the earliest submitted triangle always wins.
+                    if (pixels[pixel] != 0 && (reverseOrder ? distance < depth[pixel] : distance <= depth[pixel]))
                         continue;
 
                     double value = a.Value + u * valueU + v * valueV;
@@ -250,11 +262,11 @@ namespace SpaceSignal
             }
         }
 
-        public void Draw(Graphics graphics)
+        public void Draw(Graphics graphics, bool nearRowsLast)
         {
             if (triangleCount > 0)
             {
-                RasterizeTriangles();
+                RasterizeTriangles(nearRowsLast);
                 ClearTriangles();
             }
 

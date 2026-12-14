@@ -14,7 +14,6 @@ namespace SpaceSignal
 
         private const int HeaderHeight = 54;
         private const int BarButtonWidth = 32;
-        private const int WideButtonWidth = 98;
         private const int FullscreenRevealHeight = 6;
         private const int StandardRefreshLimit = 60;
         private static readonly long PlaybackControlsInterval = Stopwatch.Frequency / StandardRefreshLimit;
@@ -63,8 +62,10 @@ namespace SpaceSignal
         private readonly ActionButton heatFlipHorizontalButton = new ActionButton("", Glyph.FlipHorizontal);
         private readonly ActionButton heatFlipVerticalButton = new ActionButton("", Glyph.FlipVertical);
         private readonly ActionButton heatResetDirectionButton = new ActionButton("", Glyph.ResetView);
-        private readonly ActionButton heatFullscreenButton = new ActionButton("全屏", Glyph.Expand);
+        private readonly ActionButton heatCompactButton = new ActionButton("", Glyph.CompactGrid);
+        private readonly ActionButton heatFullscreenButton = new ActionButton("", Glyph.Expand);
         private readonly ActionButton surfaceFullscreenButton = new ActionButton("", Glyph.Expand);
+        private readonly ActionButton[] heatHeaderButtons;
         private readonly ActionButton[] surfaceCameraButtons;
         private readonly ActionButton topBarButton = new ActionButton("", Glyph.UpChevron);
         private readonly ActionButton bottomBarButton = new ActionButton("", Glyph.Chevron);
@@ -123,6 +124,8 @@ namespace SpaceSignal
 
         public Dashboard(Recording example)
         {
+            heatHeaderButtons = new[] { heatRotateButton, heatFlipHorizontalButton, heatFlipVerticalButton,
+                heatResetDirectionButton, heatCompactButton, heatFullscreenButton };
             surfaceCameraButtons = new[] { surfaceTopButton, surfaceFrontButton, surfaceSideButton,
                 surfaceRotateButton, surfaceFitButton, resetViewButton, surfaceFullscreenButton };
             clock = new PlaybackClock(example);
@@ -169,18 +172,15 @@ namespace SpaceSignal
             surfaceStyleButton.TabIndex = 0;
             for (int index = 0; index < surfaceCameraButtons.Length; index++)
                 surfaceCameraButtons[index].TabIndex = index + 1;
-            heatRotateButton.TabIndex = 0;
-            heatFlipHorizontalButton.TabIndex = 1;
-            heatFlipVerticalButton.TabIndex = 2;
-            heatResetDirectionButton.TabIndex = 3;
-            heatFullscreenButton.TabIndex = 4;
+            for (int index = 0; index < heatHeaderButtons.Length; index++)
+                heatHeaderButtons[index].TabIndex = index;
             channelSelector.TabIndex = 0;
             waveformBaselineButton.TabIndex = 1;
             rangeButton.TabIndex = 2;
             peakButton.TabIndex = 3;
 
-            heat.Controls.AddRange(new Control[] { heatRotateButton, heatFlipHorizontalButton, heatFlipVerticalButton,
-                heatResetDirectionButton, heatFullscreenButton, heatFrameRate });
+            heat.Controls.AddRange(heatHeaderButtons);
+            heat.Controls.Add(heatFrameRate);
             surface.Controls.AddRange(new Control[] { surfaceStyleButton, surfaceFrameRate });
             surface.Controls.AddRange(surfaceCameraButtons);
             waveform.Controls.AddRange(new Control[] { channelSelector, waveformBaselineButton, rangeButton, peakButton });
@@ -265,6 +265,8 @@ namespace SpaceSignal
             BindHeatDirection(heatFlipVerticalButton, "纵向翻转", direction => direction.FlipVertical());
             BindHeatDirection(heatResetDirectionButton, "重置方向", direction => default(HeatOrientation));
             ApplyHeatOrientation(preferred.HeatOrientation);
+            heatCompactButton.Click += (sender, args) => SetHeatCompactTiles(!heat.CompactTiles);
+            SetHeatCompactTiles(preferred.HeatCompactTiles);
             ConfigureSurfaceStyleMenu();
             ConfigureExampleMenu();
             tips.SetToolTip(openButton, "按表头坐标自动排布通道，或打开两列单通道文件。");
@@ -385,26 +387,11 @@ namespace SpaceSignal
 
         private void LayoutChartControls()
         {
-            const int directionWidth = 24;
-            const int directionStep = directionWidth + 3;
             bool heatOnly = fullscreenView == FullscreenView.Heat;
-            bool compactFullscreenButton = !heatOnly && heat.Width < 376;
-            int heatFullscreenWidth = heatOnly ? WideButtonWidth : compactFullscreenButton ? 28 : 64;
-            heatFullscreenButton.Text = heatOnly ? "退出全屏" : compactFullscreenButton ? "" : "全屏";
-            heatFullscreenButton.SetBounds(heat.Width - 12 - heatFullscreenWidth, 8, heatFullscreenWidth, 28);
-            int directionLeft = heatFullscreenButton.Left - 6 - directionWidth - 3 * directionStep;
-            heatRotateButton.SetBounds(directionLeft, 8, directionWidth, 28);
-            heatFlipHorizontalButton.SetBounds(directionLeft + directionStep, 8, directionWidth, 28);
-            heatFlipVerticalButton.SetBounds(directionLeft + 2 * directionStep, 8, directionWidth, 28);
-            heatResetDirectionButton.SetBounds(directionLeft + 3 * directionStep, 8, directionWidth, 28);
-            heat.SetHeaderButtonInset(heat.Width - directionLeft + 6);
-            int cameraRight = surface.Width - 12;
-            for (int index = surfaceCameraButtons.Length - 1; index >= 0; index--)
-            {
-                surfaceCameraButtons[index].SetBounds(cameraRight - directionWidth, 8, directionWidth, 28);
-                cameraRight -= directionStep;
-            }
-            surfaceStyleButton.SetBounds(cameraRight - 115, 8, 112, 28);
+            LayoutChartButtons(heat.Width, heatHeaderButtons);
+            heat.SetHeaderButtonInset(heat.Width - heatRotateButton.Left + 4);
+            LayoutChartButtons(surface.Width, surfaceCameraButtons);
+            surfaceStyleButton.SetBounds(surfaceTopButton.Left - 118, 8, 112, 28);
             int heatBadgeHeight = heatFrameRate.DisplayHeight;
             int surfaceBadgeHeight = surfaceFrameRate.DisplayHeight;
             heatFrameRate.SetBounds(14, Math.Max(0, heat.Height - 10 - heatBadgeHeight),
@@ -412,6 +399,18 @@ namespace SpaceSignal
             surfaceFrameRate.SetBounds(13, Math.Max(0, surface.Height - 12 - surfaceBadgeHeight),
                 FrameRateBadge.BadgeWidth, surfaceBadgeHeight);
             heat.SetBottomInset(heatOnly ? heatBadgeHeight + 4 : 0);
+        }
+
+        private static void LayoutChartButtons(int chartWidth, ActionButton[] buttons)
+        {
+            const int buttonWidth = 24;
+            int gap = chartWidth < 350 ? 2 : 3;
+            int right = chartWidth - (chartWidth < 350 ? 8 : 12);
+            for (int index = buttons.Length - 1; index >= 0; index--)
+            {
+                buttons[index].SetBounds(right - buttonWidth, 8, buttonWidth, 28);
+                right -= buttonWidth + gap;
+            }
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -616,6 +615,7 @@ namespace SpaceSignal
             var preferences = new DashboardPreferences {
                 Palette = PaletteFor(PaletteScope.Shared).Name, HeatPalette = paletteNames[(int)PaletteScope.Heat],
                 SurfacePalette = paletteNames[(int)PaletteScope.Surface], HeatOrientation = heat.Orientation,
+                HeatCompactTiles = heat.CompactTiles,
                 Style = selectedSurfaceStyle,
                 Speed = clock.Speed, Loop = clock.Loop, Range = manualScale,
                 TopBarCollapsed = topBarCollapsed, BottomBarCollapsed = bottomBarCollapsed
@@ -934,6 +934,16 @@ namespace SpaceSignal
             SavePreferences();
         }
 
+        private void SetHeatCompactTiles(bool compact)
+        {
+            heat.SetCompactTiles(compact);
+            heatCompactButton.Selected = compact;
+            string action = compact ? "恢复通道间隔" : "紧凑排布（取消通道间隔）";
+            heatCompactButton.AccessibleName = "二维热力图：" + action;
+            tips.SetToolTip(heatCompactButton, action);
+            SavePreferences();
+        }
+
         private void ConfigureSurfaceStyleMenu()
         {
             StyleMenu(surfaceStyles);
@@ -975,7 +985,7 @@ namespace SpaceSignal
         {
             StyleMenu(examples);
             var gridExample = new ToolStripMenuItem("4 × 4 多通道模拟样例") { ForeColor = Theme.Text };
-            var singleExample = new ToolStripMenuItem("单通道模拟样例") { ForeColor = Theme.Text };
+            var singleExample = new ToolStripMenuItem("单通道静态加载样例") { ForeColor = Theme.Text };
             gridExample.Click += (sender, args) => ApplyRecording(Recording.LoadGridExample());
             singleExample.Click += (sender, args) => ApplyRecording(Recording.LoadExample());
             examples.Items.AddRange(new ToolStripItem[] { gridExample, singleExample });
@@ -1105,8 +1115,8 @@ namespace SpaceSignal
             bool showSurfaceHeader = fullscreenHeaderVisible && fullscreenView == FullscreenView.Surface;
             heat.SetFullscreenHeaderVisible(showHeatHeader);
             surface.SetFullscreenHeaderVisible(showSurfaceHeader);
-            heatRotateButton.Visible = heatFlipHorizontalButton.Visible = heatFlipVerticalButton.Visible =
-                heatResetDirectionButton.Visible = heatFullscreenButton.Visible = windowed || showHeatHeader;
+            foreach (ActionButton button in heatHeaderButtons)
+                button.Visible = windowed || showHeatHeader;
             surfaceStyleButton.Visible = windowed || showSurfaceHeader;
             foreach (ActionButton button in surfaceCameraButtons)
                 button.Visible = windowed || showSurfaceHeader;
@@ -1160,7 +1170,7 @@ namespace SpaceSignal
             surface.SetChartFullscreen(fullscreenView == FullscreenView.Surface);
             ApplyChartHeaderVisibility();
             UpdateFullscreenButton(heatFullscreenButton, fullscreenView == FullscreenView.Heat, "二维热力图");
-            UpdateFullscreenButton(surfaceFullscreenButton, fullscreenView == FullscreenView.Surface, "三维曲面图", iconOnly: true);
+            UpdateFullscreenButton(surfaceFullscreenButton, fullscreenView == FullscreenView.Surface, "三维曲面图");
 
             topBarButton.Symbol = topBarCollapsed ? Glyph.Chevron : Glyph.UpChevron;
             topBarButton.AccessibleName = topBarCollapsed ? "展开数据概况" : "收起数据概况";
@@ -1170,10 +1180,8 @@ namespace SpaceSignal
             tips.SetToolTip(bottomBarButton, bottomBarButton.AccessibleName);
         }
 
-        private void UpdateFullscreenButton(ActionButton button, bool fullscreen, string name, bool iconOnly = false)
+        private void UpdateFullscreenButton(ActionButton button, bool fullscreen, string name)
         {
-            if (!iconOnly)
-                button.Text = fullscreen ? "退出全屏" : "全屏";
             button.Symbol = fullscreen ? Glyph.Restore : Glyph.Expand;
             button.Selected = fullscreen;
             button.AccessibleName = fullscreen ? "退出" + name + "全屏" : "全屏显示" + name;

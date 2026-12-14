@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.Windows.Forms;
 
@@ -193,7 +194,7 @@ namespace SpaceSignal
         private void BuildBackdrop()
         {
             graph = new Rectangle(61, ChartTop + 10, Width - 110, Height - ChartTop - 35);
-            backdrop = new Bitmap(Width, Height - ChartTop);
+            backdrop = new Bitmap(Width, Height - ChartTop, PixelFormat.Format32bppPArgb);
             using (Graphics g = Graphics.FromImage(backdrop))
             {
                 g.Clear(Color.Transparent);

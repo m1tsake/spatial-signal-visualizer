@@ -1,5 +1,6 @@
 using System;
 using System.Drawing;
+using System.Runtime.CompilerServices;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
@@ -75,6 +76,7 @@ float4 PaintMountain(PixelInput input) : SV_TARGET
         private IntPtr resolvedTexture;
         private IntPtr readbackTexture;
         private Bitmap image;
+        private Size targetSize;
         private int maxTextureSize;
         private int samples = 1;
         private Vertex[] vertices = new Vertex[1024];
@@ -168,6 +170,7 @@ float4 PaintMountain(PixelInput input) : SV_TARGET
             return true;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void AddMountainTriangle(HeightVertex a, HeightVertex b, HeightVertex c, bool side)
         {
             uint paint = side ? 0x00FF0000u : 0u;
@@ -181,7 +184,15 @@ float4 PaintMountain(PixelInput input) : SV_TARGET
                 if (first <= last)
                     paint |= (uint)(first | (last << 8));
             }
-            AppendTriangle(ProjectHeight(a, paint), ProjectHeight(b, paint), ProjectHeight(c, paint));
+            // Write straight into the upload array. Shared points have already been
+            // projected into clip space, but contour limits belong to the triangle.
+            if (vertexCount + 3 > vertices.Length)
+                Array.Resize(ref vertices, vertices.Length * 2);
+            int start = vertexCount;
+            vertices[start] = new Vertex(a.X, a.Y, a.Z, paint, (float)a.Value, resolution);
+            vertices[start + 1] = new Vertex(b.X, b.Y, b.Z, paint, (float)b.Value, resolution);
+            vertices[start + 2] = new Vertex(c.X, c.Y, c.Z, paint, (float)c.Value, resolution);
+            vertexCount = start + 3;
         }
 
         public void AddTriangle(PointF a, PointF b, PointF c, Color color)
@@ -266,14 +277,55 @@ float4 PaintMountain(PixelInput input) : SV_TARGET
             vertices[vertexCount++] = d;
         }
 
+        // A worker owns the entire transparent frame. Read full-size output directly
+        // into it before creating a Graphics, avoiding a clear and an extra alpha blend.
+        public bool TryDrawFrame(Bitmap frame)
+        {
+            if (vertexCount > 0 && resolution == 1 && frame.Size == bounds.Size)
+                return TryRender(frame);
+
+            using (Graphics graphics = Graphics.FromImage(frame))
+            {
+                graphics.Clear(Color.Transparent);
+                Theme.Prepare(graphics);
+                graphics.TranslateTransform(-bounds.X, -bounds.Y);
+                return TryDraw(graphics);
+            }
+        }
+
         public bool TryDraw(Graphics graphics)
         {
             if (vertexCount == 0)
                 return true;
 
+            if (!TryRender(null))
+                return false;
+            if (image.Size == bounds.Size)
+                graphics.DrawImageUnscaled(image, bounds.Location);
+            else
+            {
+                GraphicsState state = graphics.Save();
+                try
+                {
+                    graphics.InterpolationMode = InterpolationMode.NearestNeighbor;
+                    graphics.PixelOffsetMode = PixelOffsetMode.Half;
+                    graphics.DrawImage(image, bounds, 0, 0, image.Width, image.Height, GraphicsUnit.Pixel);
+                }
+                finally
+                {
+                    graphics.Restore(state);
+                }
+            }
+            return true;
+        }
+
+        private bool TryRender(Bitmap destination)
+        {
             try
             {
                 PrepareTarget();
+                if (destination == null && image == null)
+                    image = new Bitmap(targetSize.Width, targetSize.Height, PixelFormat.Format32bppPArgb);
                 UploadVertices();
                 if (heightPalette != null)
                 {
@@ -293,28 +345,12 @@ float4 PaintMountain(PixelInput input) : SV_TARGET
                     output = resolvedTexture;
                 }
                 copyResource(context, readbackTexture, output);
-                ReadPixels();
+                ReadPixels(destination ?? image);
             }
             catch (ExternalException) { return false; }
             catch (OutOfMemoryException) { return false; }
             catch (ArgumentException) { return false; }
 
-            if (image.Size == bounds.Size)
-                graphics.DrawImageUnscaled(image, bounds.Location);
-            else
-            {
-                GraphicsState state = graphics.Save();
-                try
-                {
-                    graphics.InterpolationMode = InterpolationMode.NearestNeighbor;
-                    graphics.PixelOffsetMode = PixelOffsetMode.Half;
-                    graphics.DrawImage(image, bounds, 0, 0, image.Width, image.Height, GraphicsUnit.Pixel);
-                }
-                finally
-                {
-                    graphics.Restore(state);
-                }
-            }
             return true;
         }
 
@@ -340,9 +376,11 @@ float4 PaintMountain(PixelInput input) : SV_TARGET
             return new Vertex((point.X - bounds.X) * scaleX - 1f, 1f - (point.Y - bounds.Y) * scaleY, depth, rgba, u, v);
         }
 
-        private Vertex ProjectHeight(HeightVertex vertex, uint paint)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public HeightVertex ProjectHeight(PointF point, double depth, double value, bool border)
         {
-            return Project(vertex.Point, paint, 0.5f - (float)vertex.Depth * depthScale, (float)vertex.Value, resolution);
+            return new HeightVertex((point.X - bounds.X) * scaleX - 1f, 1f - (point.Y - bounds.Y) * scaleY,
+                0.5f - (float)depth * depthScale, value, border);
         }
 
         private void Initialize(IntPtr adapter)
@@ -468,7 +506,7 @@ float4 PaintMountain(PixelInput input) : SV_TARGET
         {
             Size size = new Size(Math.Max(1, (int)(bounds.Width * resolution)), Math.Max(1, (int)(bounds.Height * resolution)));
             bool needsDepth = heightPalette != null;
-            if (image != null && image.Size == size && (depthView != IntPtr.Zero) == needsDepth)
+            if (targetSize == size && (depthView != IntPtr.Zero) == needsDepth)
                 return;
 
             var setTargets = Entry<SetTargetsFn>(context, ContextSetTargets);
@@ -501,7 +539,7 @@ float4 PaintMountain(PixelInput input) : SV_TARGET
             float origin = needsDepth ? 0 : 0.5f;
             var viewport = new Viewport { Left = origin, Top = origin, Width = size.Width, Height = size.Height, MaxDepth = 1 };
             Entry<SetViewportsFn>(context, ContextSetViewports)(context, 1, ref viewport);
-            image = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppPArgb);
+            targetSize = size;
         }
 
         private IntPtr CreateTexture(Size size, uint format, int sampleCount, uint usage, uint bind, uint access)
@@ -586,14 +624,14 @@ float4 PaintMountain(PixelInput input) : SV_TARGET
             values[offset + 3] = alpha;
         }
 
-        private void ReadPixels()
+        private void ReadPixels(Bitmap destinationImage)
         {
             MappedResource mapped;
             Check(map(context, readbackTexture, 0, MapRead, 0, out mapped));
             try
             {
-                var area = new Rectangle(Point.Empty, image.Size);
-                BitmapData pixels = image.LockBits(area, ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);
+                var area = new Rectangle(Point.Empty, targetSize);
+                BitmapData pixels = destinationImage.LockBits(area, ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);
                 try
                 {
                     int rowBytes = area.Width * 4;
@@ -613,7 +651,7 @@ float4 PaintMountain(PixelInput input) : SV_TARGET
                 }
                 finally
                 {
-                    image.UnlockBits(pixels);
+                    destinationImage.UnlockBits(pixels);
                 }
             }
             finally
@@ -624,6 +662,7 @@ float4 PaintMountain(PixelInput input) : SV_TARGET
 
         private void ReleaseTarget()
         {
+            targetSize = Size.Empty;
             Release(ref targetView);
             Release(ref depthView);
             Release(ref targetTexture);
@@ -663,15 +702,16 @@ float4 PaintMountain(PixelInput input) : SV_TARGET
 
         public struct HeightVertex
         {
-            public readonly PointF Point;
-            public readonly double Depth;
+            public readonly float X, Y, Z;
             public readonly double Value;
             public readonly bool Border;
 
-            public HeightVertex(PointF point, double depth, double value, bool border)
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public HeightVertex(float x, float y, float z, double value, bool border)
             {
-                Point = point;
-                Depth = depth;
+                X = x;
+                Y = y;
+                Z = z;
                 Value = value;
                 Border = border;
             }

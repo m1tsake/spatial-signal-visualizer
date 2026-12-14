@@ -142,13 +142,7 @@ namespace SpaceSignal
                 if (buffer == null)
                     buffer = new Bitmap(request.Bounds.Width, request.Bounds.Height, PixelFormat.Format32bppPArgb);
 
-                using (Graphics graphics = Graphics.FromImage(buffer))
-                {
-                    graphics.Clear(Color.Transparent);
-                    Theme.Prepare(graphics);
-                    graphics.TranslateTransform(-request.Bounds.X, -request.Bounds.Y);
-                    DrawFrame(graphics, request);
-                }
+                DrawFrame(buffer, request);
             }
             catch (ExternalException)
             {
@@ -209,7 +203,7 @@ namespace SpaceSignal
             }
         }
 
-        private void DrawFrame(Graphics graphics, Request request)
+        private void DrawFrame(Bitmap buffer, Request request)
         {
             // Only the worker uses this Direct3D context. Pixel readback can block on the GPU.
             if (appliedGpuOptionsVersion != request.GpuOptionsVersion)
@@ -220,28 +214,36 @@ namespace SpaceSignal
                     gpu = GpuSurfaceRenderer.TryCreate(request.GpuAdapter);
             }
 
+            bool rendered = false;
             if (gpu != null)
             {
-                bool rendered = false;
                 try
                 {
                     rendered = mesh.QueueGpu(gpu, request.Position, request.Channel, request.Palette, request.Projection,
-                        request.Style, request.Bounds, request.Options) && gpu.TryDraw(graphics);
+                        request.Style, request.Bounds, request.Options) && gpu.TryDrawFrame(buffer);
                 }
                 catch (OutOfMemoryException) { }
 
-                if (rendered)
-                {
-                    if (mesh.UsesMountainSurface(request.Style))
-                        mesh.DrawVertices(graphics, request.Position, request.Channel, request.Palette, request.Projection,
-                            request.Style, request.Options);
+                if (!rendered)
+                    ReleaseGpu();
+                else if (!mesh.UsesMountainSurface(request.Style) || !request.Options.ShowVertices)
                     return;
-                }
-                ReleaseGpu();
             }
 
-            mesh.Draw(graphics, request.Position, request.Channel, request.Palette, request.Projection,
-                request.Style, request.Bounds, request.Options);
+            using (Graphics graphics = Graphics.FromImage(buffer))
+            {
+                Theme.Prepare(graphics);
+                graphics.TranslateTransform(-request.Bounds.X, -request.Bounds.Y);
+                if (rendered)
+                    mesh.DrawVertices(graphics, request.Position, request.Channel, request.Palette, request.Projection,
+                        request.Style, request.Options);
+                else
+                {
+                    graphics.Clear(Color.Transparent);
+                    mesh.Draw(graphics, request.Position, request.Channel, request.Palette, request.Projection,
+                        request.Style, request.Bounds, request.Options);
+                }
+            }
         }
 
         private void Complete(RenderedFrame result)

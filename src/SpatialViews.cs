@@ -2,11 +2,11 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Runtime.CompilerServices;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.Globalization;
-using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 namespace SpaceSignal
@@ -133,6 +133,15 @@ namespace SpaceSignal
             visualVersion++;
         }
 
+        protected static void CopyBackdrop(Graphics g, Bitmap background)
+        {
+            // Both canvases clear the entire backdrop to the opaque control color.
+            CompositingMode previous = g.CompositingMode;
+            g.CompositingMode = CompositingMode.SourceCopy;
+            g.DrawImageUnscaled(background, Point.Empty);
+            g.CompositingMode = previous;
+        }
+
         protected void ReportDrawnFrame()
         {
             if (drawnVisualVersion == visualVersion && drawnPosition.Equals(Position))
@@ -182,8 +191,6 @@ namespace SpaceSignal
         private Size displayGridSize;
         private Rectangle[] tiles = new Rectangle[0];
         private Bitmap backdrop;
-        private Bitmap gridImage;
-        private int[] gridPixels;
         private double[] gridValues;
         private Color[] gridColors;
         private SamplePosition? rasterPosition;
@@ -226,6 +233,17 @@ namespace SpaceSignal
         }
 
         public HeatOrientation Orientation { get; private set; }
+        public bool CompactTiles { get; private set; }
+
+        public void SetCompactTiles(bool compact)
+        {
+            if (CompactTiles == compact)
+                return;
+            CompactTiles = compact;
+            ClearBackdrop();
+            MarkVisualChange();
+            Invalidate();
+        }
 
         public void SetOrientation(HeatOrientation orientation)
         {
@@ -276,7 +294,11 @@ namespace SpaceSignal
                 using (Graphics background = Graphics.FromImage(backdrop))
                     DrawBackdrop(background);
             }
-            g.DrawImageUnscaled(backdrop, Point.Empty);
+            bool gridInClip = !grid.IsEmpty && e.ClipRectangle.IntersectsWith(grid);
+            if (gridInClip && tiles.Length >= RasterTileThreshold &&
+                (!rasterPosition.HasValue || !rasterPosition.Value.Equals(Position)))
+                UpdateGridPixels();
+            CopyBackdrop(g, backdrop);
             if (grid.IsEmpty)
             {
                 lastGridPaint = Stopwatch.GetTimestamp();
@@ -286,17 +308,16 @@ namespace SpaceSignal
 
             bool multipleCells = HasMultipleCells;
             int visibleTiles = VisibleTileCount;
-            bool gridInClip = e.ClipRectangle.IntersectsWith(grid);
             if (gridInClip)
             {
                 lastGridPaint = Stopwatch.GetTimestamp();
-                if (tiles.Length >= RasterTileThreshold)
-                {
-                    DrawGridImage(g);
-                }
-                else
+                if (tiles.Length < RasterTileThreshold)
                 {
                     VoltageScale scale = DisplayScale;
+                    // Pixel-aligned edges keep the background from showing between touching cells.
+                    SmoothingMode smoothing = g.SmoothingMode;
+                    if (CompactTiles)
+                        g.SmoothingMode = SmoothingMode.None;
                     using (var brush = new SolidBrush(Theme.Plot))
                     {
                         for (int index = 0; index < visibleTiles; index++)
@@ -311,6 +332,7 @@ namespace SpaceSignal
                             }
                         }
                     }
+                    g.SmoothingMode = smoothing;
                 }
                 if (hasTileLabels)
                 {
@@ -338,15 +360,12 @@ namespace SpaceSignal
                 ReportDrawnFrame();
         }
 
-        private void DrawGridImage(Graphics graphics)
+        private unsafe void UpdateGridPixels()
         {
-            var bounds = new Rectangle(Point.Empty, grid.Size);
-            if (gridImage == null)
-            {
-                gridImage = new Bitmap(grid.Width, grid.Height, PixelFormat.Format32bppPArgb);
-                gridPixels = new int[grid.Width * grid.Height];
-            }
-            if (!rasterPosition.HasValue || !rasterPosition.Value.Equals(Position))
+            // The layout and visible channel set stay fixed until ClearBackdrop.
+            // Only repaint opaque tile interiors. Gaps and skipped cells keep the original background.
+            BitmapData bitmap = backdrop.LockBits(grid, ImageLockMode.ReadWrite, PixelFormat.Format32bppPArgb);
+            try
             {
                 VoltageScale scale = DisplayScale;
                 int inputChannels = Recording.InputChannelCount;
@@ -362,35 +381,23 @@ namespace SpaceSignal
                         gridValues[index] = value;
                         gridColors[index] = color;
                     }
-                    // Tile geometry stays fixed for this bitmap; untouched separators remain transparent.
                     int argb = color.ToArgb();
                     Rectangle fill = TileFill(tiles[index]);
-                    int start = (fill.Top - grid.Top) * grid.Width + fill.Left - grid.Left;
-                    for (int row = 0; row < fill.Height; row++, start += grid.Width)
+                    byte* start = (byte*)bitmap.Scan0 + (fill.Top - grid.Top) * bitmap.Stride +
+                        (fill.Left - grid.Left) * sizeof(int);
+                    for (int row = 0; row < fill.Height; row++, start += bitmap.Stride)
                     {
-                        int end = start + fill.Width;
-                        for (int pixel = start; pixel < end; pixel++)
-                            gridPixels[pixel] = argb;
+                        int* pixels = (int*)start;
+                        for (int x = 0; x < fill.Width; x++)
+                            pixels[x] = argb;
                     }
                 }
-                BitmapData bitmap = gridImage.LockBits(bounds, ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);
-                try
-                {
-                    if (bitmap.Stride == grid.Width * sizeof(int))
-                        Marshal.Copy(gridPixels, 0, bitmap.Scan0, gridPixels.Length);
-                    else
-                    {
-                        for (int row = 0; row < grid.Height; row++)
-                            Marshal.Copy(gridPixels, row * grid.Width, IntPtr.Add(bitmap.Scan0, row * bitmap.Stride), grid.Width);
-                    }
-                }
-                finally
-                {
-                    gridImage.UnlockBits(bitmap);
-                }
-                rasterPosition = Position;
             }
-            graphics.DrawImageUnscaled(gridImage, grid.Location);
+            finally
+            {
+                backdrop.UnlockBits(bitmap);
+            }
+            rasterPosition = Position;
         }
 
         private void DrawBackdrop(Graphics g)
@@ -501,9 +508,9 @@ namespace SpaceSignal
             return grid.Top + (row * grid.Height + displayGridSize.Height - 1) / displayGridSize.Height;
         }
 
-        private static Rectangle TileFill(Rectangle tile)
+        private Rectangle TileFill(Rectangle tile)
         {
-            return Math.Min(tile.Width, tile.Height) >= 5 ? Rectangle.Inflate(tile, -1, -1) : tile;
+            return CompactTiles || Math.Min(tile.Width, tile.Height) < 5 ? tile : Rectangle.Inflate(tile, -1, -1);
         }
 
         private void DrawTileReading(IDeviceContext text, int channel, double value, Color heat, bool multipleCells)
@@ -614,8 +621,13 @@ namespace SpaceSignal
                 return;
             }
 
-            if (reading.Length > 12 && bounds.Width < 106)
+            int readingCapacity = bounds.Width / 7;
+            if (reading.Length > readingCapacity)
                 reading = voltage.ToString("G4", CultureInfo.InvariantCulture) + " V";
+            if (reading.Length > readingCapacity)
+                reading = voltage.ToString("G2", CultureInfo.InvariantCulture) + "V";
+            if (reading.Length > readingCapacity)
+                reading = voltage.ToString("0E-0", CultureInfo.InvariantCulture) + "V";
             bounds.Height /= 2;
             Theme.Label(g, coordinates, Theme.Tick, ink, bounds, TextFormatFlags.Right);
             bounds.Offset(0, bounds.Height);
@@ -657,13 +669,7 @@ namespace SpaceSignal
 
         private void ClearBackdrop()
         {
-            if (gridImage != null)
-            {
-                gridImage.Dispose();
-                gridImage = null;
-                gridPixels = null;
-                rasterPosition = null;
-            }
+            rasterPosition = null;
             gridValues = null;
             gridColors = null;
             if (backdrop == null)
@@ -789,6 +795,7 @@ namespace SpaceSignal
         private Projection projection;
         private Bitmap sceneBackdrop;
         private Bitmap sceneOverlay;
+        private Rectangle[] overlayRegions;
         private SurfaceMesh mesh;
         private SurfaceDisplayOptions displayOptions = new SurfaceDisplayOptions(true, true, false);
         private SurfaceStyle renderStyle = SurfaceStyle.Faceted;
@@ -1059,13 +1066,15 @@ namespace SpaceSignal
                 return;
             if (sceneDirty)
                 RefreshScene();
+            else if (overlayRegions == null && projection != null)
+                overlayRegions = OverlayRegions(sceneOverlay);
             Graphics g = e.Graphics;
             if (FullscreenHeaderVisible && e.ClipRectangle.Bottom <= ChartHeaderHeight)
             {
                 DrawFullscreenHeader(g, e.ClipRectangle);
                 return;
             }
-            g.DrawImageUnscaled(sceneBackdrop, Point.Empty);
+            CopyBackdrop(g, sceneBackdrop);
             if (projection == null)
             {
                 cameraPaintPending = false;
@@ -1092,7 +1101,12 @@ namespace SpaceSignal
                 }
                 g.Restore(state);
             }
-            g.DrawImageUnscaled(sceneOverlay, Point.Empty);
+            if (overlayRegions == null)
+                g.DrawImageUnscaled(sceneOverlay, Point.Empty);
+            else
+                foreach (Rectangle area in overlayRegions)
+                    if (area.IntersectsWith(e.ClipRectangle))
+                        g.DrawImage(sceneOverlay, area, area, GraphicsUnit.Pixel);
             DrawFullscreenHeader(g, e.ClipRectangle);
             cameraPaintPending = false;
             ReportDrawnFrame();
@@ -1120,6 +1134,7 @@ namespace SpaceSignal
 
         private void RefreshScene()
         {
+            overlayRegions = null;
             if (sceneBackdrop == null || sceneBackdrop.Size != ClientSize)
             {
                 ReleaseScene();
@@ -1171,6 +1186,49 @@ namespace SpaceSignal
                 }
             }
             sceneDirty = false;
+        }
+
+        // During playback the camera is usually stationary. Locate the labels once
+        // on the first repaint, so a moving camera never pays for scanning a new overlay.
+        private static unsafe Rectangle[] OverlayRegions(Bitmap overlay)
+        {
+            const int block = 64;
+            var regions = new List<Rectangle>();
+            var bounds = new Rectangle(Point.Empty, overlay.Size);
+            BitmapData data = overlay.LockBits(bounds, ImageLockMode.ReadOnly, PixelFormat.Format32bppPArgb);
+            try
+            {
+                for (int top = 0; top < bounds.Height; top += block)
+                {
+                    int bottom = Math.Min(top + block, bounds.Height);
+                    int start = -1;
+                    for (int left = 0; left < bounds.Width; left += block)
+                    {
+                        int right = Math.Min(left + block, bounds.Width);
+                        bool visible = false;
+                        for (int y = top; y < bottom && !visible; y++)
+                        {
+                            int* row = (int*)((byte*)data.Scan0 + y * data.Stride);
+                            for (int x = left; x < right; x++)
+                            {
+                                if (row[x] == 0)
+                                    continue;
+                                visible = true;
+                                break;
+                            }
+                        }
+                        if (visible && start < 0)
+                            start = left;
+                        if (start >= 0 && (!visible || right == bounds.Width))
+                        {
+                            regions.Add(Rectangle.FromLTRB(start, top, visible ? right : left, bottom));
+                            start = -1;
+                        }
+                    }
+                }
+            }
+            finally { overlay.UnlockBits(data); }
+            return regions.ToArray();
         }
 
         private void ReleaseScene()
@@ -1796,6 +1854,7 @@ namespace SpaceSignal
                 centerY = scene.Top + scene.Height * (0.5 + panY);
             }
 
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             public PointF Point(double x, double y, double h)
             {
                 double horizontal = x * cosAz - y * sinAz;
@@ -1838,6 +1897,7 @@ namespace SpaceSignal
             public double Unit(double v) { return voltage.Unit(v); }
             public double Height(double v) { return HeightAt(Unit(v)); }
             public double HeightAt(double unit) { return (unit - floor) * height; }
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             public double Depth(double x, double y, double h)
             {
                 return (x * sinAz + y * cosAz) * cosTilt + h * sinTilt;

@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace SpaceSignal
@@ -100,6 +101,7 @@ namespace SpaceSignal
             public readonly uint Color;
             public readonly float U, V;
 
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             public Vertex(float x, float y, float z, uint color, float u, float v)
             {
                 X = x;

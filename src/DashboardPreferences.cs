@@ -13,6 +13,7 @@ namespace SpaceSignal
         public string HeatPalette = string.Empty;
         public string SurfacePalette = string.Empty;
         public HeatOrientation HeatOrientation = new HeatOrientation(0, false);
+        public bool HeatCompactTiles;
         public SurfaceStyle Style;
         public bool Loop;
         public double Speed = 1;
@@ -51,6 +52,7 @@ namespace SpaceSignal
                         if (bool.TryParse(value, out flip))
                             mirrored = flip;
                         break;
+                    case "heat-compact-tiles": bool.TryParse(value, out result.HeatCompactTiles); break;
                     case "style":
                         SurfaceStyle style;
                         if (Enum.TryParse(value, out style) && Enum.IsDefined(typeof(SurfaceStyle), style))
@@ -85,7 +87,7 @@ namespace SpaceSignal
                 "top-bar-collapsed=" + TopBarCollapsed, "bottom-bar-collapsed=" + BottomBarCollapsed,
                 "heat-palette=" + HeatPalette, "surface-palette=" + SurfacePalette,
                 "heat-rotation=" + HeatOrientation.QuarterTurns.ToString(CultureInfo.InvariantCulture),
-                "heat-mirrored=" + HeatOrientation.Mirrored
+                "heat-mirrored=" + HeatOrientation.Mirrored, "heat-compact-tiles=" + HeatCompactTiles
             };
             if (Range != null)
                 lines.Add("range=" + Range.Minimum.ToString("R", CultureInfo.InvariantCulture) + "," +

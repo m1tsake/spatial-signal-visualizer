@@ -130,7 +130,7 @@ namespace SpaceSignal
     internal enum Glyph
     {
         None, Folder, Play, Pause, Restart, Loop, Chevron, UpChevron, ResetView, Peak, Expand, Restore,
-        RotateRight, FlipHorizontal, FlipVertical, ViewTop, ViewFront, ViewSide, FitView
+        RotateRight, FlipHorizontal, FlipVertical, ViewTop, ViewFront, ViewSide, FitView, CompactGrid
     }
 
     internal sealed class ActionButton : Button
@@ -335,6 +335,11 @@ namespace SpaceSignal
                         graphics.DrawLine(pen, 9, 9, 13, 13);
                         graphics.DrawLine(pen, 3.5f, 5.5f, 7.5f, 5.5f);
                         graphics.DrawLine(pen, 5.5f, 3.5f, 5.5f, 7.5f);
+                        break;
+                    case Glyph.CompactGrid:
+                        graphics.DrawRectangle(pen, 2, 2, 10, 10);
+                        graphics.DrawLine(pen, 7, 2, 7, 12);
+                        graphics.DrawLine(pen, 2, 7, 12, 7);
                         break;
                     case Glyph.ResetView:
                         graphics.DrawArc(pen, 2, 2, 10, 10, -130, 280);

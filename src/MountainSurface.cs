@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Runtime.CompilerServices;
 
 namespace SpaceSignal
 {
@@ -67,7 +68,7 @@ namespace SpaceSignal
             int subdivisions = PrepareFrame(position, camera, options);
             rasterizer.Begin(bounds, palette, options.ShowContours, options.PlaybackPerformance);
             SubmitSurface(camera, subdivisions, rasterVertices, new RasterTarget(rasterizer));
-            rasterizer.Draw(graphics);
+            rasterizer.Draw(graphics, camera.FrontY > 0);
         }
 
         public bool QueueGpu(GpuSurfaceRenderer gpu, SamplePosition position, ColorPreset palette,
@@ -221,15 +222,37 @@ namespace SpaceSignal
             for (int x = 0; x < width; x++)
             {
                 CubicWeights across = weights[x];
-                double topHeight = across.Hermite(values[a], values[b], dx * slopesX[a], dx * slopesX[b]);
-                double bottomHeight = across.Hermite(values[c], values[d], dx * slopesX[c], dx * slopesX[d]);
+                double topHeight;
+                double bottomHeight;
+                double topSlope;
+                double bottomSlope;
+                if (x == 0)
+                {
+                    topHeight = values[a];
+                    bottomHeight = values[c];
+                    topSlope = dy * slopesY[a];
+                    bottomSlope = dy * slopesY[c];
+                }
+                else if (x == subdivisions)
+                {
+                    topHeight = values[b];
+                    bottomHeight = values[d];
+                    topSlope = dy * slopesY[b];
+                    bottomSlope = dy * slopesY[d];
+                }
+                else
+                {
+                    topHeight = across.Hermite(values[a], values[b], dx * slopesX[a], dx * slopesX[b]);
+                    bottomHeight = across.Hermite(values[c], values[d], dx * slopesX[c], dx * slopesX[d]);
+                    topSlope = dy * across.Blend(slopesY[a], slopesY[b]);
+                    bottomSlope = dy * across.Blend(slopesY[c], slopesY[d]);
+                }
                 // Cross derivatives are zero; the shared cardinal slopes keep normals continuous.
-                double topSlope = dy * across.Blend(slopesY[a], slopesY[b]);
-                double bottomSlope = dy * across.Blend(slopesY[c], slopesY[d]);
                 for (int y = 0; y < width; y++)
                 {
                     CubicWeights down = weights[y];
-                    double value = down.Hermite(topHeight, bottomHeight, topSlope, bottomSlope);
+                    double value = y == 0 ? topHeight : y == subdivisions ? bottomHeight :
+                        down.Hermite(topHeight, bottomHeight, topSlope, bottomSlope);
                     vertices[y * width + x] =
                         Project<TVertex, TTarget>(camera, left + dx * across.Position, top + dy * down.Position, value, target);
                 }
@@ -284,6 +307,7 @@ namespace SpaceSignal
             }
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static TVertex Project<TVertex, TTarget>(SurfaceView.Projection camera, double x, double y, double value,
             TTarget target) where TTarget : struct, ITriangleTarget<TVertex>
         {
@@ -331,6 +355,7 @@ namespace SpaceSignal
                 return rasterizer.Project(point, depth, value, border);
             }
 
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             public void Triangle(MountainRasterizer.Vertex a, MountainRasterizer.Vertex b, MountainRasterizer.Vertex c)
             {
                 rasterizer.Fill(a, b, c, side: false);
@@ -346,11 +371,13 @@ namespace SpaceSignal
                 this.gpu = gpu;
             }
 
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             public GpuSurfaceRenderer.HeightVertex Project(PointF point, double depth, double value, bool border)
             {
-                return new GpuSurfaceRenderer.HeightVertex(point, depth, value, border);
+                return gpu.ProjectHeight(point, depth, value, border);
             }
 
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             public void Triangle(GpuSurfaceRenderer.HeightVertex a, GpuSurfaceRenderer.HeightVertex b,
                 GpuSurfaceRenderer.HeightVertex c)
             {
@@ -374,11 +401,13 @@ namespace SpaceSignal
                 endSlope = -position * position * remaining;
             }
 
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             public double Blend(double from, double to)
             {
                 return from * (1 - end) + to * end;
             }
 
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             public double Hermite(double from, double to, double fromSlope, double toSlope)
             {
                 return Blend(from, to) + fromSlope * startSlope + toSlope * endSlope;
