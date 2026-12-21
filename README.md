@@ -32,6 +32,6 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\src\build.ps1
 
 ## 许可证
 
-本项目自有代码采用 [GNU General Public License v3.0 only](LICENSE)（`GPL-3.0-only`）。分发本项目或其衍生版本时，须按 GPLv3 的要求向接收者提供对应源码。
+本项目自有代码采用 [MIT + NO CLAUDE（MITNC-1.0）](LICENSE)。
 
 第三方色图沿用各自的许可证，详见[第三方色图许可](第三方色图许可.txt)。
